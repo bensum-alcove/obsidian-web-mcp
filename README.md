@@ -41,7 +41,7 @@ This is a server that provides network access to your personal notes. Security i
 
 **Your vault is never exposed directly to the internet.** The recommended deployment uses a Cloudflare Tunnel -- an outbound-only encrypted connection. Your machine opens no inbound ports. You can layer Cloudflare Access on top for additional authentication (SSO, device posture checks, IP restrictions) if you want defense in depth.
 
-**Path traversal is blocked at the filesystem layer.** Every file operation resolves paths against the vault root directory and rejects any attempt to escape it -- `..` traversal, symlink following, null byte injection, and dotfile access (`.obsidian`, `.git`, `.trash`) are all caught before they reach the filesystem. The server will never read or write outside your vault directory.
+**Path traversal is blocked at the filesystem layer.** Every file operation resolves paths against the vault root directory and rejects any attempt to escape it -- `..` traversal, symlink following, null byte injection, and dotfile access (`.obsidian`, `.git`, `.trash`) are all caught (the `.obsidian/` config folder is write-protected in every spelling -- case, `..`, backslash, URL-encoding -- because Obsidian executes its plugins) before they reach the filesystem. The server will never read or write outside your vault directory.
 
 **Writes are atomic.** Every file write goes to a temporary file first, then atomically replaces the target via `os.replace()`. This guarantees that neither Obsidian nor Obsidian Sync ever sees a partially-written file -- the operation either completes fully or doesn't happen at all.
 
@@ -58,7 +58,7 @@ This is a server that provides network access to your personal notes. Security i
 | `vault_search` | Full-text search across vault files (uses ripgrep if available, falls back to Python) |
 | `vault_search_frontmatter` | Query the in-memory frontmatter index by field value, substring, or field existence |
 | `vault_list` | List directory contents with recursion depth, glob filtering, and file/dir toggles |
-| `vault_move` | Move or rename a file or directory within the vault |
+| `vault_move` | Move or rename a file or directory within the vault. Like Obsidian's own rename, rewrites wikilinks, embeds and frontmatter wikilinks that point at the moved note(s) (`update_links`, default true; `dry_run` previews every edit and writes nothing) |
 | `vault_delete` | Soft-delete a file by moving it to `.trash/` (requires explicit confirmation) |
 
 ## Prerequisites

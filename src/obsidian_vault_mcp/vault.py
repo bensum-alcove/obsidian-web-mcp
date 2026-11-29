@@ -232,8 +232,8 @@ def _refuse_obsidian_config(relative_path: str) -> None:
     raise ValueError(
         f"Path {relative_path!r} refused by the .obsidian config-folder guard "
         "(rule: no-obsidian-config-writes): a path segment names the vault's "
-        "'.obsidian' folder, which holds Obsidian settings and plugins and is "
-        "write-protected for every vault tool"
+        "hidden '.obsidian' config folder, which holds Obsidian settings and "
+        "plugins and is write-protected for every vault tool"
     )
 
 
