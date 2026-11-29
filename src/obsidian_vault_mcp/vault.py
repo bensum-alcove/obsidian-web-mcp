@@ -9,6 +9,8 @@ import shutil
 import stat
 import tempfile
 import threading
+import unicodedata
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -179,14 +181,79 @@ def _check_revision(
         raise RevisionConflictError(relative_path, expected_revision, actual_revision)
 
 
+OBSIDIAN_CONFIG_DIR = ".obsidian"
+_MAX_URL_DECODE_ROUNDS = 4
+
+
+def _is_obsidian_segment(segment: str) -> bool:
+    # Trailing dots/spaces are ignored by Windows/NTFS name resolution (the
+    # vault can sit on a drvfs mount), so ".obsidian." and ".obsidian " name
+    # the same folder.
+    return segment.rstrip(" .").casefold() == OBSIDIAN_CONFIG_DIR
+
+
+def touches_obsidian_config(relative_path: str) -> bool:
+    """True if any path segment names the vault's `.obsidian/` config folder.
+
+    The folder holds Obsidian's settings and plugins, which the desktop app
+    executes, so a write there is a code-execution path. The check is
+    case-insensitive and runs on the RAW segments and on the segments after
+    lexical normalisation of `.`/`..`, backslashes, repeated slashes and
+    URL-encoding (decoded repeatedly, so `%252Eobsidian` is caught too).
+    """
+    forms = [relative_path]
+    decoded = relative_path
+    for _ in range(_MAX_URL_DECODE_ROUNDS):
+        following = urllib.parse.unquote(decoded)
+        if following == decoded:
+            break
+        decoded = following
+        forms.append(decoded)
+
+    for form in forms:
+        segments = unicodedata.normalize("NFKC", form).replace("\\", "/").split("/")
+        if any(_is_obsidian_segment(s) for s in segments):
+            return True
+        normalised: list[str] = []
+        for segment in segments:
+            if segment in ("", "."):
+                continue
+            if segment == "..":
+                if normalised:
+                    normalised.pop()
+                continue
+            normalised.append(segment)
+        if any(_is_obsidian_segment(s) for s in normalised):
+            return True
+    return False
+
+
+def _refuse_obsidian_config(relative_path: str) -> None:
+    raise ValueError(
+        f"Path {relative_path!r} refused by the .obsidian config-folder guard "
+        "(rule: no-obsidian-config-writes): a path segment names the vault's "
+        "'.obsidian' folder, which holds Obsidian settings and plugins and is "
+        "write-protected for every vault tool"
+    )
+
+
 def resolve_vault_path(relative_path: str) -> Path:
     """Resolve a relative path against the vault root, with safety checks.
 
     Raises ValueError if the path escapes the vault, contains null bytes,
-    or touches dotfile/dot-directory components.
+    touches the `.obsidian/` config folder (any spelling -- see
+    touches_obsidian_config), or touches dotfile/dot-directory components.
+
+    This is the one validator every tool that creates, modifies, moves or
+    deletes vault files goes through (write_file_atomic, move_path,
+    delete_path, the BO authoring transaction), so the `.obsidian` guard
+    lives here rather than in a parallel check.
     """
     if "\x00" in relative_path:
         raise ValueError("Path contains null bytes")
+
+    if touches_obsidian_config(relative_path):
+        _refuse_obsidian_config(relative_path)
 
     # Check for dot-prefixed components (blocks .obsidian, .trash, dotfiles)
     parts = Path(relative_path).parts
@@ -201,6 +268,13 @@ def resolve_vault_path(relative_path: str) -> Path:
 
     if not str(resolved).startswith(str(vault_root) + os.sep) and resolved != vault_root:
         raise ValueError("Path resolves outside the vault root")
+
+    # A vault-internal symlink can land inside .obsidian/ even when the
+    # caller's spelling never mentions it.
+    if resolved != vault_root and touches_obsidian_config(
+        str(resolved.relative_to(vault_root)).replace(os.sep, "/")
+    ):
+        _refuse_obsidian_config(relative_path)
 
     return resolved
 

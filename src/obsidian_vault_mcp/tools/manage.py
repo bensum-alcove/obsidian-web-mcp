@@ -8,9 +8,9 @@ from pathlib import Path
 import yaml
 
 from ..config import EXCLUDED_DIRS, VAULT_PATH
+from ..link_rewrite import execute_move
 from ..vault import (
     list_directory,
-    move_path,
     delete_path,
     resolve_vault_path,
     _iso_timestamp,
@@ -76,12 +76,24 @@ def vault_list(
 
 
 def vault_move(
-    source: str, destination: str, create_dirs: bool = True, expected_revision: str | None = None
+    source: str,
+    destination: str,
+    create_dirs: bool = True,
+    expected_revision: str | None = None,
+    update_links: bool = True,
+    dry_run: bool = False,
 ) -> str:
-    """Move a file or directory within the vault."""
+    """Move a file or directory within the vault, rewriting links to it (see link_rewrite.py)."""
     try:
-        moved = move_path(source, destination, create_dirs=create_dirs, expected_revision=expected_revision)
-        return json.dumps({"source": source, "destination": destination, "moved": moved})
+        result = execute_move(
+            source,
+            destination,
+            create_dirs=create_dirs,
+            expected_revision=expected_revision,
+            update_links=update_links,
+            dry_run=dry_run,
+        )
+        return json.dumps(result)
     except RevisionConflictError as e:
         return json.dumps({"error": str(e), "source": source, "destination": destination, **conflict_payload(e)})
     except ValueError as e:

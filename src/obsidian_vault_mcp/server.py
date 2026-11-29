@@ -340,24 +340,44 @@ def vault_list(
     name="vault_move",
     description=(
         "Move a file or directory within the vault. Validates both source and destination paths. "
+        "Like Obsidian's own rename, rewrites wikilinks, embeds and frontmatter wikilinks that point at "
+        "the moved note(s) in every other vault file (update_links, default true); bare-basename links "
+        "are rewritten only when unambiguous. The response lists links_updated, links_ambiguous, "
+        "links_failed and links_not_rewritten (.canvas/.base files that mention the old path). "
+        "dry_run=true returns the planned move and every planned link edit and writes nothing. "
         "Pass expected_revision (from a prior read's metadata.revision; files only) to reject the "
         "move with a conflict if the source has changed since."
     ),
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
 def vault_move(
-    source: str, destination: str, create_dirs: bool = True, expected_revision: str | None = None
+    source: str,
+    destination: str,
+    create_dirs: bool = True,
+    expected_revision: str | None = None,
+    update_links: bool = True,
+    dry_run: bool = False,
 ) -> str:
     """Move a file or directory."""
     inp = VaultMoveInput(
-        source=source, destination=destination, create_dirs=create_dirs, expected_revision=expected_revision
+        source=source,
+        destination=destination,
+        create_dirs=create_dirs,
+        expected_revision=expected_revision,
+        update_links=update_links,
+        dry_run=dry_run,
     )
-    result = _vault_move(inp.source, inp.destination, inp.create_dirs, inp.expected_revision)
-    try:
-        _schedule_reindex(inp.source)
-        _schedule_reindex(inp.destination)
-    except Exception:
-        pass
+    result = _vault_move(
+        inp.source, inp.destination, inp.create_dirs, inp.expected_revision, inp.update_links, inp.dry_run
+    )
+    if not inp.dry_run:
+        try:
+            _schedule_reindex(inp.source)
+            _schedule_reindex(inp.destination)
+            for edited in (json.loads(result).get("links_updated") or {}).get("edited_files", []):
+                _schedule_reindex(edited)
+        except Exception:
+            pass
     return result
 
 

@@ -136,6 +136,19 @@ class VaultMoveInput(BaseModel):
         ),
         max_length=100,
     )
+    update_links: bool = Field(
+        default=True,
+        description=(
+            "Rewrite wikilinks, embeds and frontmatter wikilinks that point at the moved note(s) in every "
+            "other vault file (like Obsidian's own rename). Set false to move without touching any link."
+        ),
+    )
+    dry_run: bool = Field(
+        default=False,
+        description=(
+            "Return the planned move and every planned link edit without writing anything."
+        ),
+    )
 
 
 class VaultDeleteInput(BaseModel):
