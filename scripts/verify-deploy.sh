@@ -23,11 +23,15 @@ fail() {
 }
 
 # 1. This checkout's HEAD must be origin/main, or already merged into it.
-git -C "$REPO" fetch origin --quiet 2>/dev/null || fail "git fetch origin failed"
+if ! remote_main=$(git -C "$REPO" ls-remote origin refs/heads/main | cut -f1) || [ -z "$remote_main" ]; then
+  fail "could not resolve origin/main"
+fi
 head_sha=$(git -C "$REPO" rev-parse HEAD)
-main_sha=$(git -C "$REPO" rev-parse origin/main)
-if [ "$head_sha" != "$main_sha" ] && ! git -C "$REPO" merge-base --is-ancestor HEAD origin/main; then
-  fail "HEAD ($head_sha) is not origin/main ($main_sha) or an ancestor of it"
+if [ "$head_sha" != "$remote_main" ] && ! {
+  git -C "$REPO" cat-file -e "$remote_main^{commit}" &&
+    git -C "$REPO" merge-base --is-ancestor HEAD "$remote_main"
+}; then
+  fail "origin/main ($remote_main) moved; HEAD ($head_sha) is not on it, or the commit isn't present locally"
 fi
 
 # 2. Every serving supervisor program must be RUNNING.
