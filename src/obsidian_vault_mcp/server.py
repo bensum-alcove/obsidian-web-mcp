@@ -14,7 +14,6 @@ import sys
 import traceback
 from contextlib import asynccontextmanager
 
-from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -26,6 +25,7 @@ from urllib.parse import urlparse
 from .access_control import should_register
 from .config import VAULT_ACCESS_MODE, VAULT_BASE_URL, VAULT_MCP_PORT, VAULT_MCP_TOKEN, VAULT_PATH
 from .frontmatter_index import FrontmatterIndex
+from .tool_profiles import ProfiledFastMCP
 
 # Static fallback list, kept only for instances that don't set VAULT_BASE_URL.
 # Security-review fix (2026-08-30, cb-brain-marketing-readonly-mcp-v1 Codex
@@ -109,7 +109,7 @@ register_commit_hook(_authoring_committed)
 
 
 # Create the MCP server
-mcp = FastMCP(
+mcp = ProfiledFastMCP(
     "obsidian_web_mcp",
     stateless_http=True,
     json_response=True,

@@ -139,3 +139,22 @@ def test_teambot_route_rejects_invalid_token_through_the_dispatcher(teambot_env)
             headers={**MCP_HEADERS, "Authorization": "Bearer totally-invalid-token"},
         )
         assert resp.status_code == 401, resp.text
+
+
+def test_teambot_keeps_fixed_surface_independent_of_main_profile(teambot_env):
+    from obsidian_vault_mcp.access_context import AccessContext, access_context
+
+    dispatcher = _build_dispatcher()
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    # The sibling app does not consult the main vault's profile.
+    marker = access_context.set(AccessContext("main-reader", "read-only", "api_key"))
+    try:
+        with TestClient(dispatcher, base_url="http://localhost") as client:
+            response = client.post("/mcp/teambot", json=payload, headers={
+                **MCP_HEADERS, "Authorization": "Bearer teambot-token",
+            })
+            names = {tool["name"] for tool in response.json()["result"]["tools"]}
+            assert len(names) == 11
+            assert {"vault_append", "vault_write"} <= names
+    finally:
+        access_context.reset(marker)

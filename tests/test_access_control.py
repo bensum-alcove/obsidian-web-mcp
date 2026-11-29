@@ -99,6 +99,27 @@ def test_should_register_unclassified_tool_fails_closed_in_every_mode():
             should_register("some_future_tool_nobody_classified", mode)
 
 
+def test_fine_tool_classes_partition_the_instance_inventory():
+    from obsidian_vault_mcp.tool_profiles import TOOL_CLASSES, ToolClass
+
+    assert TOOL_CLASSES[ToolClass.DESTRUCTIVE] == {"vault_move", "vault_delete", "vault_batch_delete"}
+    assert TOOL_CLASSES[ToolClass.BO_AUTHORING] == {name for name in TOOL_ACCESS_CLASS if name.startswith("bo_")}
+    assert set().union(*TOOL_CLASSES.values()) == set(TOOL_ACCESS_CLASS)
+    assert sum(map(len, TOOL_CLASSES.values())) == len(TOOL_ACCESS_CLASS)
+
+
+def test_mcp_registry_audit_rejects_tool_bypassing_classification(tmp_path):
+    output = _run_server_subprocess(tmp_path, {}, """
+from obsidian_vault_mcp import server
+server.mcp.add_tool(lambda: None, name="unclassified_tool")
+try:
+    server.build_app()
+except RuntimeError as exc:
+    print(exc)
+""")
+    assert "Tool 'unclassified_tool' has no entry in access_control" in output
+
+
 def _run_server_subprocess(vault_dir, extra_env, code):
     env = {
         "VAULT_PATH": str(vault_dir),

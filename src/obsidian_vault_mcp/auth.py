@@ -1,20 +1,26 @@
 """Bearer token authentication middleware for the vault MCP server.
 
-Two auth paths (when VAULT_AUTH_PASSWORD is set):
+Supported main-vault credentials:
   1. Legacy: Authorization: Bearer <VAULT_MCP_TOKEN>
   2. OAuth:  Authorization: Bearer <oauth-issued token from /token>
 
-When VAULT_AUTH_PASSWORD is NOT set, only path 1 is checked (existing behaviour).
+  3. Scoped API keys in the configured token database.
 """
 
 import hmac
+import logging
 import os
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from . import config
+from .access_context import LEGACY_BEARER, LEGACY_OAUTH, AccessContext, access_context
 from .config import VAULT_AUTH_PASSWORD, VAULT_BASE_URL, VAULT_MCP_TOKEN
+from .tool_profiles import principal_map
+
+logger = logging.getLogger(__name__)
 
 TEAMBOT_MCP_TOKEN = os.environ.get("TEAMBOT_MCP_TOKEN", "")
 _TEAMBOT_PREFIX = "/mcp/teambot"
@@ -37,6 +43,15 @@ def _get_base_url(request: Request) -> str:
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
+    @staticmethod
+    async def _dispatch_authenticated(request, call_next, identity: AccessContext):
+        marker = access_context.set(identity)
+        try:
+            logger.info("Vault request authorized for principal %r", identity.principal_id)
+            return await call_next(request)
+        finally:
+            access_context.reset(marker)
+
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         if path in _AUTH_EXEMPT or path.startswith("/.well-known/"):
@@ -57,13 +72,23 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
             # Path 1: legacy VAULT_MCP_TOKEN
             if VAULT_MCP_TOKEN and hmac.compare_digest(token, VAULT_MCP_TOKEN):
-                return await call_next(request)
+                return await self._dispatch_authenticated(request, call_next, LEGACY_BEARER)
 
-            # Path 2: OAuth-issued token (only active when password gate is set)
-            if VAULT_AUTH_PASSWORD:
-                from .oauth import is_valid_oauth_token
-                if is_valid_oauth_token(token):
-                    return await call_next(request)
+            if token and (VAULT_AUTH_PASSWORD or config.VAULT_TOKEN_DB):
+                from .oauth import lookup_bearer_token
+
+                credential = lookup_bearer_token(token, allow_oauth=bool(VAULT_AUTH_PASSWORD))
+                if credential is not None:
+                    kind, principal = credential
+                    if kind == "access" and principal is None:
+                        identity = LEGACY_OAUTH
+                    else:
+                        profile = principal_map.profile_for(principal) if principal else None
+                        source = "oauth" if kind == "access" else kind
+                        identity = AccessContext(principal, profile, source) if profile else None
+                    if identity is not None:
+                        return await self._dispatch_authenticated(request, call_next, identity)
+                    return JSONResponse({"error": "Principal is not enabled"}, status_code=403)
 
         # Unauthorized — return appropriate 401
         if VAULT_AUTH_PASSWORD:

@@ -24,18 +24,18 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from . import config
+from .tool_profiles import principal_map
 
 logger = logging.getLogger(__name__)
 
 # --- In-memory stores (auth codes always live here; short 10-min TTL makes
 # restart loss harmless) ---
 
-# code -> {client_id, redirect_uri, code_challenge, code_challenge_method, expires_at}
+# code -> OAuth client and PKCE fields, expiry, principal
 _auth_codes: dict[str, dict] = {}
 
-# token -> expires_at (unix timestamp) — used only when VAULT_TOKEN_DB is unset.
-# This is the original pre-persistence store, kept byte-identical for that path.
-_tokens: dict[str, float] = {}
+# Access token -> (expires_at, principal), used only without VAULT_TOKEN_DB.
+_tokens: dict[str, tuple[float, str | None]] = {}
 
 # --- SQLite-backed token store (used when VAULT_TOKEN_DB is set) ---
 #
@@ -52,80 +52,100 @@ def _hash_token(token: str) -> str:
 
 def _get_db() -> sqlite3.Connection:
     global _db_conn
-    if _db_conn is None:
+    with _db_lock:
+        if _db_conn is not None:
+            return _db_conn
         db_path = Path(config.VAULT_TOKEN_DB).expanduser()
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS tokens ("
-            "token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, "
-            "scope TEXT, expires_at REAL NOT NULL, created_at REAL NOT NULL)"
-        )
-        conn.commit()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            # Serialize the schema check and migration even across processes.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS tokens ("
+                    "token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT, "
+                    "expires_at REAL NOT NULL, created_at REAL NOT NULL, principal TEXT)"
+                )
+                if not any(row[1] == "principal" for row in conn.execute("PRAGMA table_info(tokens)")):
+                    conn.execute("ALTER TABLE tokens ADD COLUMN principal TEXT")
+        except sqlite3.Error:
+            conn.close()
+            raise
         try:
             db_path.chmod(0o600)
         except OSError:
             pass
         _db_conn = conn
-    return _db_conn
+        return conn
 
 
-def _store_token(token: str, kind: str, ttl_seconds: float, scope: str = "vault") -> None:
+def _store_token(
+    token: str, kind: str, ttl_seconds: float, scope: str = "vault", *, principal: str | None = None
+) -> None:
     now = time.time()
     if config.VAULT_TOKEN_DB:
         conn = _get_db()
-        with _db_lock:
+        with _db_lock, conn:
             conn.execute("DELETE FROM tokens WHERE expires_at < ?", (now,))
             conn.execute(
-                "INSERT OR REPLACE INTO tokens (token_hash, kind, scope, expires_at, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (_hash_token(token), kind, scope, now + ttl_seconds, now),
+                "INSERT INTO tokens (token_hash, kind, scope, expires_at, created_at, principal) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (_hash_token(token), kind, scope, now + ttl_seconds, now, principal),
             )
-            conn.commit()
+    elif kind == "access":
+        _tokens[token] = (now + ttl_seconds, principal)
     else:
-        _tokens[token] = now + ttl_seconds
+        raise ValueError("Refresh tokens and API keys require VAULT_TOKEN_DB")
 
 
-def _consume_refresh_token(token: str) -> bool:
-    """Validate and single-use-delete a refresh token (rotation). SQLite-mode only."""
+def _consume_refresh_token(token: str) -> tuple[str | None] | None:
+    """Atomically consume a valid refresh token and return its principal row."""
     if not config.VAULT_TOKEN_DB:
-        return False
+        return None
     conn = _get_db()
     token_hash = _hash_token(token)
-    with _db_lock:
-        row = conn.execute(
-            "SELECT expires_at FROM tokens WHERE token_hash = ? AND kind = 'refresh'",
-            (token_hash,),
+    with _db_lock, conn:
+        return conn.execute(
+            "DELETE FROM tokens WHERE token_hash = ? AND kind = 'refresh' AND expires_at >= ? "
+            "AND typeof(expires_at) IN ('real', 'integer') "
+            "RETURNING principal",
+            (token_hash, time.time()),
         ).fetchone()
-        if row is None or row[0] < time.time():
-            return False
-        conn.execute("DELETE FROM tokens WHERE token_hash = ?", (token_hash,))
-        conn.commit()
-    return True
 
 
 def _cleanup() -> None:
     now = time.time()
     for k in [k for k, v in _auth_codes.items() if v["expires_at"] < now]:
         del _auth_codes[k]
-    for k in [k for k, v in _tokens.items() if v < now]:
+    for k in [k for k, (expiry, _) in _tokens.items() if expiry < now]:
         del _tokens[k]
+
+
+def lookup_bearer_token(token: str, *, allow_oauth: bool) -> tuple[str, str | None] | None:
+    """Return kind and principal for an eligible, unexpired bearer credential."""
+    if config.VAULT_TOKEN_DB:
+        conn = _get_db()
+        with _db_lock:
+            return conn.execute(
+                "SELECT kind, principal FROM tokens WHERE token_hash = ? AND expires_at > ? "
+                "AND typeof(expires_at) IN ('real', 'integer') "
+                "AND (kind = 'api_key' OR (kind = 'access' AND ?))",
+                (_hash_token(token), time.time(), allow_oauth),
+            ).fetchone()
+    if allow_oauth:
+        _cleanup()
+        stored = _tokens.get(token)
+        if stored is not None and stored[0] > time.time():
+            return "access", stored[1]
+    return None
 
 
 def is_valid_oauth_token(token: str) -> bool:
     """Check whether a token is a valid, unexpired OAuth-issued access token."""
-    if config.VAULT_TOKEN_DB:
-        conn = _get_db()
-        with _db_lock:
-            row = conn.execute(
-                "SELECT expires_at FROM tokens WHERE token_hash = ? AND kind = 'access'",
-                (_hash_token(token),),
-            ).fetchone()
-        return row is not None and row[0] > time.time()
-    _cleanup()
-    exp = _tokens.get(token)
-    return exp is not None and exp > time.time()
+    credential = lookup_bearer_token(token, allow_oauth=True)
+    return credential is not None and credential[0] == "access"
 
 
 def _base_url(request: Request) -> str:
@@ -329,7 +349,19 @@ async def _authorize_post(request: Request) -> Response:
     if not redirect_uri:
         return JSONResponse({"error": "invalid_request"}, status_code=400)
 
-    if not hmac.compare_digest(password, config.VAULT_AUTH_PASSWORD):
+    # Refuse ambiguous password assignments. An extra password that matches
+    # the legacy password must never silently issue a legacy credential.
+    matches = []
+    if isinstance(password, str):
+        supplied = password.encode()
+        legacy_password = config.VAULT_AUTH_PASSWORD
+        if legacy_password and hmac.compare_digest(supplied, legacy_password.encode()):
+            matches.append(None)
+        for profile, configured_password in config.VAULT_PROFILE_PASSWORDS.items():
+            if configured_password and hmac.compare_digest(supplied, configured_password.encode()):
+                matches.append(f"oauth_{profile}")
+
+    if len(matches) != 1 or (matches[0] is not None and principal_map.profile_for(matches[0]) is None):
         return _render_login(
             client_id, redirect_uri, state, code_challenge, code_challenge_method,
             "Incorrect password. Please try again.",
@@ -343,6 +375,7 @@ async def _authorize_post(request: Request) -> Response:
         "code_challenge": code_challenge,
         "code_challenge_method": code_challenge_method,
         "expires_at": time.time() + 600,  # 10 minutes
+        "principal": matches[0],
     }
 
     logger.info(f"Auth code issued for client_id={client_id!r}")
@@ -382,9 +415,15 @@ def _validate_client_secret(request: Request, form, client_id: str) -> JSONRespo
     return None
 
 
-def _issue_token_response() -> JSONResponse:
+def _issue_token_response(principal: str | None) -> JSONResponse:
+    if principal is not None and principal_map.profile_for(principal) is None:
+        return JSONResponse(
+            {"error": "invalid_grant", "error_description": "Principal is not enabled"},
+            status_code=400,
+        )
+
     access_token = secrets.token_hex(32)
-    _store_token(access_token, "access", config.VAULT_TOKEN_TTL_SECONDS)
+    _store_token(access_token, "access", config.VAULT_TOKEN_TTL_SECONDS, principal=principal)
 
     body = {
         "access_token": access_token,
@@ -394,7 +433,7 @@ def _issue_token_response() -> JSONResponse:
     }
     if config.VAULT_TOKEN_DB:
         refresh_token = secrets.token_hex(32)
-        _store_token(refresh_token, "refresh", config.VAULT_REFRESH_TTL_SECONDS)
+        _store_token(refresh_token, "refresh", config.VAULT_REFRESH_TTL_SECONDS, principal=principal)
         body["refresh_token"] = refresh_token
 
     return JSONResponse(body)
@@ -415,13 +454,14 @@ async def token_endpoint(request: Request) -> JSONResponse:
 
     if grant_type == "refresh_token":
         refresh_token = form.get("refresh_token", "")
-        if not refresh_token or not _consume_refresh_token(refresh_token):
+        row = _consume_refresh_token(refresh_token) if refresh_token else None
+        if row is None:
             return JSONResponse(
                 {"error": "invalid_grant", "error_description": "Invalid or expired refresh token"},
                 status_code=400,
             )
         logger.info(f"OAuth token refreshed for client_id={client_id!r}")
-        return _issue_token_response()
+        return _issue_token_response(row[0])
 
     if grant_type != "authorization_code":
         return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
@@ -479,7 +519,7 @@ async def token_endpoint(request: Request) -> JSONResponse:
             )
 
     logger.info(f"OAuth token issued for client_id={client_id!r}")
-    return _issue_token_response()
+    return _issue_token_response(code_data["principal"])
 
 
 # ---------------------------------------------------------------------------

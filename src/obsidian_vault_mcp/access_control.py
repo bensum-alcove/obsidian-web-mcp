@@ -13,6 +13,8 @@ write") -- classification is a fixed, reviewed table.
 
 from enum import Enum
 
+from .tool_profiles import TOOL_CLASSES, ToolClass
+
 
 class AccessClass(str, Enum):
     READ = "read"
@@ -21,46 +23,15 @@ class AccessClass(str, Enum):
 
 VALID_ACCESS_MODES = ("full", "read_only")
 
-# Every tool registered via @tool_gate(...) in server.py must appear here.
-# "read": never writes vault content, never mutates BO schedule/spec state.
-# "mutation": writes vault content and/or BO schedule/spec state (directly,
-# or indirectly via a nested helper -- see the classification evidence in
-# this build's output doc for the file:line trace behind each entry).
+# Preserve the existing instance ceiling, including these three BO reads.
+_BO_READS = {"bo_validate_build_graph", "bo_authoring_context", "bo_authoring_job"}
 TOOL_ACCESS_CLASS: dict[str, AccessClass] = {
-    # --- Pure reads ---
-    "vault_read": AccessClass.READ,
-    "vault_batch_read": AccessClass.READ,
-    "vault_search": AccessClass.READ,
-    "vault_search_frontmatter": AccessClass.READ,
-    "vault_list": AccessClass.READ,
-    "vault_read_section": AccessClass.READ,
-    "vault_recent_changes": AccessClass.READ,
-    "vault_stats": AccessClass.READ,
-    "vault_session_start": AccessClass.READ,
-    "vault_client_context": AccessClass.READ,
-    "vault_entity": AccessClass.READ,
-    "vault_query": AccessClass.READ,
-    "vault_answer_context": AccessClass.READ,
-    "bo_validate_build_graph": AccessClass.READ,
-    "bo_authoring_context": AccessClass.READ,
-    "bo_authoring_job": AccessClass.READ,
-    "vault_semantic_search": AccessClass.READ,
-    "vault_read_smart": AccessClass.READ,
-    # --- Mutations ---
-    "vault_write": AccessClass.MUTATION,
-    "vault_batch_frontmatter_update": AccessClass.MUTATION,
-    "vault_move": AccessClass.MUTATION,
-    "vault_delete": AccessClass.MUTATION,
-    "vault_patch_section": AccessClass.MUTATION,
-    "vault_append": AccessClass.MUTATION,
-    "vault_batch_write": AccessClass.MUTATION,
-    "vault_str_replace": AccessClass.MUTATION,
-    "vault_batch_delete": AccessClass.MUTATION,
-    "vault_batch_str_replace": AccessClass.MUTATION,
-    "bo_create_build": AccessClass.MUTATION,
-    "bo_create_chain": AccessClass.MUTATION,
-    "bo_author_feature": AccessClass.MUTATION,
-    "bo_activate_existing_spec": AccessClass.MUTATION,
+    name: (
+        AccessClass.READ
+        if category is ToolClass.READ or name in _BO_READS else AccessClass.MUTATION
+    )
+    for category, names in TOOL_CLASSES.items()
+    for name in names
 }
 
 

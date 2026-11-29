@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import sqlite3
+import time
 
 import pytest
 from starlette.applications import Starlette
@@ -48,7 +49,7 @@ def _pkce_pair():
     return verifier, challenge
 
 
-def _get_auth_code(client, verifier_challenge):
+def _get_auth_code(client, verifier_challenge, password="correct-horse"):
     verifier, challenge = verifier_challenge
     resp = client.post(
         "/authorize",
@@ -58,7 +59,7 @@ def _get_auth_code(client, verifier_challenge):
             "state": "xyz",
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-            "password": "correct-horse",
+            "password": password,
         },
         follow_redirects=False,
     )
@@ -195,6 +196,99 @@ def test_refresh_grant_rejected_when_token_db_unset(oauth_env):
     )
     assert resp.status_code == 400
     assert resp.json()["error"] == "invalid_grant"
+
+
+def test_restricted_principal_survives_consent_and_repeated_refresh(oauth_env, monkeypatch):
+    from obsidian_vault_mcp import auth
+    from obsidian_vault_mcp.access_context import access_context
+    from starlette.responses import JSONResponse
+
+    client, tmp_path = oauth_env
+    profile_map = tmp_path / "profiles.json"
+    profile_map.write_text('{"oauth_read-only":"read-only"}')
+    monkeypatch.setattr(config, "VAULT_TOOL_PROFILE_MAP", str(profile_map))
+    monkeypatch.setattr(config, "VAULT_PROFILE_PASSWORDS", {"read-only": "restricted-fixture"})
+    monkeypatch.setattr(config, "VAULT_TOKEN_DB", str(tmp_path / "tokens.db"))
+    monkeypatch.setattr(auth, "VAULT_AUTH_PASSWORD", "correct-horse")
+
+    async def show_identity(request):
+        return JSONResponse(vars(access_context.get()))
+
+    app = Starlette(routes=[Route("/mcp", show_identity)])
+    app.add_middleware(auth.BearerAuthMiddleware)
+    protected = TestClient(app)
+    pair = _pkce_pair()
+    code = _get_auth_code(client, pair, "restricted-fixture")
+    response = _exchange_code(client, code, pair[0])
+    for _ in range(3):
+        assert response.status_code == 200
+        body = response.json()
+        checked = protected.get("/mcp", headers={"Authorization": f"Bearer {body['access_token']}"})
+        assert checked.json() == {
+            "principal_id": "oauth_read-only", "profile": "read-only", "source": "oauth",
+        }
+        response = client.post("/token", data={
+            "grant_type": "refresh_token", "refresh_token": body["refresh_token"],
+            "client_id": "test-client", "client_secret": "test-secret",
+        })
+    assert response.status_code == 200
+    profile_map.unlink()
+    denied = client.post("/token", data={
+        "grant_type": "refresh_token", "refresh_token": response.json()["refresh_token"],
+        "client_id": "test-client", "client_secret": "test-secret",
+    })
+    assert denied.status_code == 400
+    assert denied.json()["error"] == "invalid_grant"
+
+
+def test_profile_consent_without_valid_configuration_is_refused(oauth_env, monkeypatch):
+    client, tmp_path = oauth_env
+    profile_map = tmp_path / "profiles.json"
+    monkeypatch.setattr(config, "VAULT_TOOL_PROFILE_MAP", str(profile_map))
+    monkeypatch.setattr(config, "VAULT_PROFILE_PASSWORDS", {"writer": "restricted-fixture"})
+
+    def submit(password):
+        return client.post("/authorize", data={
+            "redirect_uri": "https://example.com/cb", "password": password,
+        }, follow_redirects=False)
+
+    assert submit("restricted-fixture").status_code == 200  # missing map
+    profile_map.write_text('{"oauth_writer":"writer"}')
+    assert submit("restricted-fixture").status_code == 302
+    monkeypatch.setattr(config, "VAULT_PROFILE_PASSWORDS", {"writer": ""})
+    assert submit("restricted-fixture").status_code == 200
+    monkeypatch.setattr(config, "VAULT_PROFILE_PASSWORDS", {"writer": "correct-horse"})
+    assert submit("correct-horse").status_code == 200  # ambiguous, never legacy
+
+
+def test_schema_migration_is_additive_and_idempotent(oauth_env, monkeypatch):
+    client, tmp_path = oauth_env
+    path = tmp_path / "old.db"
+    monkeypatch.setattr(config, "VAULT_TOKEN_DB", str(path))
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, "
+            "scope TEXT, expires_at REAL NOT NULL, created_at REAL NOT NULL)"
+        )
+        for kind in ("access", "refresh"):
+            digest = hashlib.sha256(f"old-{kind}-fixture".encode()).hexdigest()
+            conn.execute("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)",
+                         (digest, kind, "vault", time.time() + 60, time.time()))
+
+    for _ in range(2):
+        conn = oauth._get_db()
+        columns = list(conn.execute("PRAGMA table_info(tokens)"))
+        assert [(row[1], row[3]) for row in columns].count(("principal", 0)) == 1
+        assert oauth.lookup_bearer_token("old-access-fixture", allow_oauth=True) == ("access", None)
+        conn.close()
+        oauth._db_conn = None
+
+    response = client.post("/token", data={
+        "grant_type": "refresh_token", "refresh_token": "old-refresh-fixture",
+        "client_id": "test-client", "client_secret": "test-secret",
+    })
+    assert response.status_code == 200
+    assert oauth.lookup_bearer_token(response.json()["access_token"], allow_oauth=True) == ("access", None)
 
 
 def test_garbage_and_missing_token_invalid(oauth_env, monkeypatch, tmp_path):

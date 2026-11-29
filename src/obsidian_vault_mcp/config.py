@@ -26,6 +26,16 @@ VAULT_SERVICE_STATE_DIR = os.environ.get("VAULT_SERVICE_STATE_DIR", "")
 
 # OAuth 2.1 password gate (opt-in — leave unset for no auth gate)
 VAULT_AUTH_PASSWORD = os.environ.get("VAULT_AUTH_PASSWORD", "")
+
+# Optional consent passwords and non-secret per-principal configuration.
+VAULT_PROFILE_PASSWORDS = {
+    "full": os.environ.get("VAULT_AUTH_PASSWORD_FULL", ""),
+    "writer": os.environ.get("VAULT_AUTH_PASSWORD_WRITER", ""),
+    "read-only": os.environ.get("VAULT_AUTH_PASSWORD_READ_ONLY", ""),
+    "core": os.environ.get("VAULT_AUTH_PASSWORD_CORE", ""),
+}
+VAULT_TOOL_PROFILE_MAP = os.environ.get("VAULT_TOOL_PROFILE_MAP", "")
+VAULT_TOOL_REFUSAL_LOG = os.environ.get("VAULT_TOOL_REFUSAL_LOG", "")
 VAULT_BASE_URL = os.environ.get("VAULT_BASE_URL", "")  # e.g. https://vault.bensum.org
 
 # OAuth 2.1 client credentials (required when VAULT_AUTH_PASSWORD is set)

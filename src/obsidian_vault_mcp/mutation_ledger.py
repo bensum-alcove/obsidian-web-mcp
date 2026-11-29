@@ -49,6 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config
+from .access_context import access_context
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +212,11 @@ def record(event: MutationEvent) -> None:
         if handler is None:
             _record_metric("failed")
             return
-        line = json.dumps(event.to_dict(timestamp), sort_keys=True, ensure_ascii=False)
+        details = event.to_dict(timestamp)
+        identity = access_context.get()
+        if identity is not None:
+            details["actor"] = identity.principal_id
+        line = json.dumps(details, sort_keys=True, ensure_ascii=False)
         _events_logger.info(line)
         _record_metric("recorded")
     except Exception:
