@@ -33,9 +33,9 @@ def _structural_ui(tag: str, attrs: dict) -> bool:
 
 
 def _hidden(attrs: dict, *, disclosure: bool) -> bool:
-    return bool(
-        _DISPLAY_NONE.search(_CSS_COMMENTS.sub("", attrs.get("style", "")))
-        or (not disclosure and ("hidden" in attrs or attrs.get("aria-hidden", "").strip().lower() == "true"))
+    return not disclosure and (
+        "hidden" in attrs or attrs.get("aria-hidden", "").strip().lower() == "true"
+        or bool(_DISPLAY_NONE.search(_CSS_COMMENTS.sub("", attrs.get("style", ""))))
     )
 
 

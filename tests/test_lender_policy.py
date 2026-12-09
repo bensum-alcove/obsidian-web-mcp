@@ -920,7 +920,7 @@ def test_collapsed_disclosures_keep_policy_text(policy_vault, monkeypatch):
         <main><h1>Terms</h1>
         <button aria-expanded="false" aria-controls="limits limits2">Limits</button>
         <div id="limits" aria-hidden="true"><p>Threshold 69%.</p></div>
-        <div id="limits2" hidden><p>Limit $4 million.</p></div>
+        <div id="limits2" hidden style="display: none"><p>Limit $4 million.</p></div>
         <broker-accordion><section>
             <button aria-expanded="false">Exceptions</button>
             <div class="accordion__content" aria-hidden="true"><p>Cap 94%.</p></div>

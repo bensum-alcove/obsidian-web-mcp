@@ -2,6 +2,7 @@
 
 import pytest
 
+from obsidian_vault_mcp.lender_policy import capture, extract
 from obsidian_vault_mcp.lender_policy.format import TABLE_MARKER, parse_chapter, section_hash
 from tests.test_lender_policy import capture_pdf, pdf, policy_vault, text_at
 
@@ -119,6 +120,7 @@ def test_staggered_prose_keeps_words(policy_vault):
     )
     result = capture_pdf(pdf(drawing), dry_run=True)
     text = parse_chapter(result["markdown"])[0]["text"]
+    assert result["status"] == "current", result["extraction"]
     assert "Limit is 67% on this line" in " ".join(text.split())
     assert "Amount is $350 on the next line" in text
 
@@ -150,3 +152,20 @@ def test_oldstyle_digits_and_off_page_notes(policy_vault):
     text = parse_chapter(result["markdown"])[0]["text"]
     assert "125% target" in text
     assert "Authoring notes" not in text
+    assert result["status"] == "current"
+
+
+def test_independent_reader_names_each_page_with_changed_tokens(policy_vault, monkeypatch):
+    def merged_and_dropped(*args, **kwargs):
+        result = extract.extract_pdf(*args, **kwargs)
+        result.sections[1]["text"] = result.sections[1]["text"].replace("3. 136%", "3.136%")
+        result.sections[2]["text"] = result.sections[2]["text"].replace("19", "")
+        return result
+
+    monkeypatch.setattr(capture, "extract_pdf", merged_and_dropped)
+    result = capture_pdf(pdf(["Overview"], ["3. 136% threshold"], ["19 days"]), dry_run=True)
+    assert result["status"] == "quarantined"
+    report = result["extraction"]
+    assert report["second_reader_mismatch_pages"] == [2, 3]
+    assert "p.2: token 1, reader '3', capture '3.136%'" in report["qa_notes"]
+    assert "p.3: token 1, reader '19', capture 'days'" in report["qa_notes"]
