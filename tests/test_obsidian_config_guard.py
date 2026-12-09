@@ -2,10 +2,12 @@
 (vault-link-safe-moves, scope B)."""
 
 import json
+from unittest.mock import patch
 
 import pytest
 
-from obsidian_vault_mcp import access_control, authoring_transaction as tx, vault
+from obsidian_vault_mcp import access_control, authoring_transaction as tx, config, vault
+from obsidian_vault_mcp.lender_policy.capture import policy_capture
 from obsidian_vault_mcp.tools import manage, write
 
 VARIANTS = [
@@ -27,9 +29,21 @@ VARIANTS = [
 ]
 
 
+def _capture_into_root(path):
+    with patch.object(config, "LENDER_POLICY_ROOT", path):
+        return json.dumps(policy_capture(
+            lender_folder="Fixture", lender_code="FIX", policy_id="1", title="Fixture",
+            amendment_date="2026-12-01", published_date="2026-12-01", effective_from="2026-12-01",
+            brands=["Fixture"], channel="broker", doc_class="credit-policy", source_system="Fixture",
+            source_url="https://example.invalid/", source_entry_id="1", source_file="fixture.pdf",
+            topics=[], signed_as="Fixture",
+        ))
+
+
 def _calls(path):
     """One call per write-capable tool, each targeting `path` as its vault path."""
     return {
+        "policy_capture": lambda: _capture_into_root(path),
         "vault_write": lambda: write.vault_write(path, "payload"),
         "vault_batch_write": lambda: write.vault_batch_write([{"path": path, "content": "payload"}]),
         "vault_batch_frontmatter_update": lambda: write.vault_batch_frontmatter_update(
@@ -57,7 +71,7 @@ GUARD_TESTED_TOOLS = {
     "vault_write", "vault_batch_write", "vault_batch_frontmatter_update", "vault_patch_section",
     "vault_append", "vault_str_replace", "vault_batch_str_replace", "vault_move", "vault_delete",
     "vault_batch_delete", "bo_create_build", "bo_create_chain", "bo_author_feature",
-    "bo_activate_existing_spec",
+    "bo_activate_existing_spec", "policy_capture",
 }
 BO_AUTHORING_TOOLS = {"bo_create_build", "bo_create_chain", "bo_author_feature", "bo_activate_existing_spec"}
 

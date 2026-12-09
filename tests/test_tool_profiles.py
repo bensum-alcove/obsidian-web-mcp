@@ -16,10 +16,11 @@ READ_ONLY = frozenset("""
     vault_read vault_batch_read vault_read_section vault_read_smart vault_search
     vault_search_frontmatter vault_semantic_search vault_query vault_answer_context
     vault_entity vault_client_context vault_list vault_recent_changes vault_stats vault_session_start
+    policy_legacy_diff
 """.split())
 WRITER = READ_ONLY | frozenset("""
     vault_write vault_append vault_patch_section vault_str_replace vault_batch_write
-    vault_batch_str_replace vault_batch_frontmatter_update
+    vault_batch_str_replace vault_batch_frontmatter_update policy_capture
 """.split())
 CORE = frozenset("""
     vault_answer_context vault_query vault_read vault_read_section vault_batch_read vault_search
@@ -46,10 +47,11 @@ def rpc(client, endpoint, method, bearer, **params):
     )
 
 
-def test_full_tool_list_matches_base_bytes(tmp_path):
+def test_full_tool_list_preserves_existing_tool_bytes(tmp_path):
     result = subprocess.run(
         [sys.executable, "-B", "-c", """
 from hashlib import sha256
+import json
 from starlette.testclient import TestClient
 from obsidian_vault_mcp import server
 
@@ -60,7 +62,14 @@ with TestClient(server.build_app(), base_url="http://localhost:8420") as client:
         "Authorization": "Bearer shared-fixture",
     }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     response.raise_for_status()
-    print(len(response.json()["result"]["tools"]), sha256(response.content).hexdigest())
+    payload = response.json()
+    tools = payload["result"]["tools"]
+    additions = {"policy_capture", "policy_legacy_diff"}
+    assert len(tools) == 34
+    assert {item["name"] for item in tools if item["name"] in additions} == additions
+    payload["result"]["tools"] = [item for item in tools if item["name"] not in additions]
+    legacy_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    print(len(payload["result"]["tools"]), sha256(legacy_bytes).hexdigest())
 """],
         env={
             "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
