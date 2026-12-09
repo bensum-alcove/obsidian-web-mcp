@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from io import BytesIO
-from itertools import pairwise, zip_longest
+from itertools import pairwise
 import re
 from typing import Literal, TypedDict
 
@@ -11,7 +11,7 @@ from pdfplumber.page import Page
 from pdfplumber.table import Table
 from pdfplumber.utils import extract_text
 
-from .format import FENCE, SectionInput, brand_marker, normalise
+from .format import FENCE, NUMBER, SectionInput, brand_marker
 
 DEFAULT_CLUTTER = frozenset({"Logout", "Contact Us", "Comment on this policy", "Rate this policy"})
 _NUMBERED = re.compile(r"^([0-9]+(?:\.[0-9]+)*)\s+(.+)$")
@@ -21,7 +21,6 @@ _CHANGE_LABEL = re.compile(
     re.IGNORECASE,
 )
 _LEADERS = re.compile(r"\s*(?:\.{2,}|…+)\s*[0-9]+\s*$")
-_PAGE_TRAILER = re.compile(r"\s+[0-9]+\s*$")
 _TICKS = str.maketrans("√✔", "✓✓")
 
 
@@ -30,17 +29,12 @@ class Block:
     page: int
     text: str
     table: str = ""
+    navigation: bool = False
 
 
 class SectionHint(TypedDict):
     number: str
     title: str
-
-
-@dataclass(frozen=True)
-class ContentsRow:
-    line: str
-    keys: set[tuple[str, str]]
 
 
 @dataclass(frozen=True)
@@ -51,7 +45,7 @@ class Extraction:
     tables_rebuilt: int
     tables_unverified: int
     repeated_cells: tuple[str, ...] = ()
-    contents_source: Literal["pdf", "hint", "none"] = "none"
+    contents_source: Literal["hint", "none"] = "none"
     sections_hint_misses: tuple[str, ...] = ()
 
 
@@ -207,7 +201,9 @@ def _matches_column(cell: Fragment, headers: list[Fragment]) -> bool:
     return any(abs(cell.left - header.left) <= 1 for header in headers)
 
 
-def _borderless_blocks(page: Page, lines: list[dict]) -> list[tuple[tuple[float, float], Block]]:
+def _borderless_blocks(
+    page: Page, lines: list[dict], destinations: list[tuple],
+) -> list[tuple[tuple[float, float], Block]]:
     fragments = [_column_fragments(line) for line in lines]
     # Near a normal word gap, demand a repeated column start and keep the
     # result positioned. The tighter split can also occur within prose.
@@ -268,13 +264,17 @@ def _borderless_blocks(page: Page, lines: list[dict]) -> list[tuple[tuple[float,
             block = (Block(page.page_number, render_table(grid), "rebuilt") if grid is not None
                      else Block(page.page_number, unverified_table(_column_layout(rows)), "unverified"))
         else:
-            block = Block(page.page_number, first["text"])
+            navigation = any(
+                all(_inside(char, bounds) for char in first["chars"] if char["text"].strip())
+                for bounds in destinations
+            )
+            block = Block(page.page_number, first["text"], navigation=navigation)
         positioned.append(((first["top"], first["x0"]), block))
         index = end
     return positioned
 
 
-def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
+def _page_blocks(page: Page, clutter: frozenset[str], *, verify_headings: bool) -> list[Block]:
     tables = page.find_tables()
     positioned = [
         ((table.bbox[1], table.bbox[0]),
@@ -286,146 +286,99 @@ def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
     )
     lines = [line for line in prose.extract_text_lines()
              if line["text"] not in clutter and not line["text"].startswith("Home View")]
-    positioned.extend(_borderless_blocks(page, lines))
+    destinations = []
+    if verify_headings:
+        for annotation in page.annots:
+            data = annotation["data"]
+            if (getattr(data.get("Subtype"), "name", None) == "Link"
+                    and ("Dest" in data or getattr(data.get("A", {}).get("S"), "name", None) == "GoTo")):
+                destinations.append(tuple(annotation[key] for key in ("x0", "top", "x1", "bottom")))
+    positioned.extend(_borderless_blocks(page, lines, destinations))
     return [block for _, block in sorted(positioned, key=lambda pair: pair[0])]
 
 
-def _toc_entries(
-    blocks: list[Block], start: int,
-) -> tuple[int, set[tuple[str, str]], list[ContentsRow]]:
-    """Find the first body heading matching the preceding contents catalogue."""
-    entries: set[tuple[str, str]] = set()
-    rows: list[tuple[int, ContentsRow]] = []
-    history_start = None
-    for index in range(start + 1, len(blocks)):
-        block = blocks[index]
-        if history_start is None and not block.table and _CHANGE_LABEL.fullmatch(block.text):
-            history_start = index
-        match = _NUMBERED.fullmatch(block.text) if not block.table else None
-        if not match:
-            continue
-        number, title = match.groups()
-        leaderless = _LEADERS.sub("", title)
-        key = number, normalise(title)
-        if key in entries and title == leaderless:
-            return index, entries, [row for _, row in rows]
-        if history_start is not None:
-            continue
-        keys = {(number, normalise(leaderless))}
-        # Single spaces between a title and page number are common in PDFs.
-        if without_page := _PAGE_TRAILER.sub("", leaderless):
-            keys.add((number, normalise(without_page)))
-        entries.update(keys)
-        rows.append((index, ContentsRow(block.text, keys)))
-    if history_start is not None and entries:
-        # The history label delimits the catalogue even if the PDF contains
-        # no matching body headings. History cannot supply those headings.
-        return history_start, entries, [row for _, row in rows]
-    # A dedicated contents page can end with a plain list even when none of
-    # its headings recur in the body. A label followed by ordinary prose is
-    # insufficient evidence of a catalogue.
-    next_page = next((i for i in range(start + 1, len(blocks))
-                      if blocks[i].page > blocks[start].page), len(blocks))
-    page_rows = [row for index, row in rows if index < next_page]
-    if (next_page < len(blocks) and page_rows
-            and len(page_rows) == next_page - start - 1):
-        return next_page, {key for row in page_rows for key in row.keys}, page_rows
-    # An unmatchable heading could be a partial or differently formatted TOC.
-    # Keep every entry verbatim and resume numbering after its last leader row.
-    leader_rows = [
-        index for index in range(start + 1, len(blocks)) if _LEADERS.search(blocks[index].text)
-    ]
-    end = leader_rows[-1] + 1 if leader_rows else start + 1
-    return end, set(), [row for index, row in rows if index < end]
+def _match_headings(
+    blocks: list[Block], hints: list[SectionHint],
+) -> tuple[dict[int, tuple[int, str, str]], tuple[str, ...]]:
+    """Locate the hinted lines using whitespace-only equality.
 
-
-def _hint_key(hint: SectionHint) -> tuple[str, str]:
-    return hint["number"], normalise(hint["title"])
-
-
-def _hint_misses(
-    hints: list[SectionHint], catalogue: list[ContentsRow] | None,
-    body_headings: dict[tuple[str, str], int],
-) -> tuple[str, ...]:
-    lines = [f"{hint['number']} {hint['title']}" for hint in hints]
-    keys = [_hint_key(hint) for hint in hints]
+    A line explicitly marked as a jump to another position stays in the text.
+    """
+    headings = {}
     misses = []
-    if catalogue is not None:
-        for item, row in zip_longest(zip(keys, lines, strict=True), catalogue):
-            if item is None:
-                misses.append(f"Missing from hint (PDF contents): {row.line}")
-            elif row is None:
-                misses.append(f"Missing from PDF contents: {item[1]}")
-            elif item[0] not in row.keys:
-                misses.append(f"Hint: {item[1]} (PDF contents: {row.line})")
-    previous = -1
-    for key, line in zip(keys, lines, strict=True):
-        index = body_headings.get(key, -1)
-        if index <= previous:
-            misses.append(f"Missing or out of order in body: {line}")
-        else:
-            previous = index
-    return tuple(misses)
+    seen: set[tuple[str, str]] = set()
+    numbered = {hint["number"] for hint in hints if hint["number"]}
+    section_ids: set[str] = {"preamble"}
+    cursor = 0
+    for hint in hints:
+        number, title = hint["number"], " ".join(hint["title"].split())
+        expected = f"{number} {title}" if number else title
+        if ((number, title) in seen or number in section_ids
+                or (number and not re.fullmatch(NUMBER, number)) or not title):
+            misses.append(f"Invalid or duplicate heading: {expected}")
+            continue
+        seen.add((number, title))
+        if not number:
+            # Unnumbered headings still need a stable citation ID in Markdown.
+            slug = re.sub(r"[^\w]+|_", "-", title.casefold()).strip("-")
+            number = base = f"heading-{slug}" if slug else "heading"
+            suffix = 2
+            while number in section_ids or number in numbered:
+                number = f"{base}-{suffix}"
+                suffix += 1
+        section_ids.add(number)
+        matches = []
+        for start in range(cursor, len(blocks)):
+            block = blocks[start]
+            if not block.text or block.table or block.navigation:
+                continue
+            text = " ".join(block.text.split())
+            end = start + 1
+            while expected.startswith(text + " ") and end < len(blocks):
+                continuation = blocks[end]
+                if (not continuation.text or continuation.table or continuation.navigation
+                        or continuation.page != block.page):
+                    break
+                text += " " + " ".join(continuation.text.split())
+                end += 1
+            if expected == text:
+                matches.append((start, end))
+        if not matches:
+            misses.append(f"Missing or out of order in body: {expected}")
+            continue
+        if len(matches) > 1:
+            misses.append(f"Ambiguous heading in body: {expected}")
+        start, cursor = matches[0]
+        headings[start] = (cursor, number, title)
+    return ({} if misses else headings), tuple(misses)
 
 
 def _sections(
     blocks: list[Block], brands: list[tuple[re.Pattern, str]],
-    sections_hint: list[SectionHint] | None,
-) -> tuple[list[SectionInput], Literal["pdf", "hint", "none"], tuple[str, ...]]:
+    headings: dict[int, tuple[int, str, str]],
+) -> list[SectionInput]:
     sections: list[SectionInput] = []
     lines: list[str] = []
-    seen: set[str] = set()
     pending_pages: list[int] = []
-    toc_start = next((i for i, block in enumerate(blocks)
-                      if not block.table and _TOC_LABEL.fullmatch(block.text)), -1)
-    toc_end, entries, catalogue = _toc_entries(blocks, toc_start) if toc_start >= 0 else (-1, set(), [])
-    contents_source: Literal["pdf", "hint", "none"] = "none"
-    if catalogue:
-        contents_source = "pdf"
-        if sections_hint is not None:
-            entries = {key for row in catalogue for key in row.keys}
-    elif sections_hint:
-        contents_source = "hint"
-        entries = {_hint_key(hint) for hint in sections_hint}
-    closing_history = False
-    body_headings: dict[tuple[str, str], int] = {}
+    heading_end = 0
 
     def start_section(number: str, title: str, page: int) -> None:
         if sections:
             sections[-1]["text"] = "\n".join(lines)
             lines.clear()
-        seen.add(number)
         sections.append(SectionInput(number=number, title=title, pages=(page, page), text=""))
 
     for index, block in enumerate(blocks):
+        if index < heading_end:
+            continue
         if not block.text:
             pending_pages.append(block.page)
             continue
         first = pending_pages[0] if pending_pages else block.page
-        if index == toc_start:
-            start_section("toc", block.text, first)
-            heading = True
-        elif (not block.table and "change-history" not in seen and _CHANGE_LABEL.fullmatch(block.text)
-              and (not toc_start < index < toc_end
-                   or any(item.text for item in blocks[index + 1:toc_end]))):
-            closing_history = any(number[0].isdigit() for number in seen)
-            start_section("change-history", block.text, first)
-            heading = True
-        else:
-            match = _NUMBERED.fullmatch(block.text) if not block.table else None
-            in_history = bool(sections and sections[-1]["number"] == "change-history")
-            history_entry = (contents_source != "hint" and in_history
-                             and (closing_history or index < toc_start))
-            heading = bool(
-                match and match[1] not in seen and not toc_start < index < toc_end
-                and not history_entry
-                and (not entries or (contents_source == "pdf" and index < toc_start)
-                     or (match[1], normalise(match[2])) in entries)
-            )
-            if heading:
-                start_section(*match.groups(), first)
-                if sections_hint is not None and index >= toc_end:
-                    body_headings[match[1], normalise(match[2])] = index
+        heading = headings.get(index)
+        if heading:
+            heading_end, number, title = heading
+            start_section(number, title, first)
         if not sections:
             start_section("preamble", "Preamble", first)
         for page in pending_pages:
@@ -433,7 +386,9 @@ def _sections(
         pending_pages.clear()
         sections[-1]["pages"] = (sections[-1]["pages"][0], block.page)
         if heading:
-            if codes := matching_brands(block.text, brands):
+            if codes := matching_brands(
+                " ".join(item.text for item in blocks[index:heading_end]), brands,
+            ):
                 sections[-1]["heading_brands"] = codes
         else:
             text = block.text
@@ -449,10 +404,7 @@ def _sections(
         lines.append(f"<!-- p.{page} -->")
         sections[-1]["pages"] = (sections[-1]["pages"][0], page)
     sections[-1]["text"] = "\n".join(lines)
-    misses = _hint_misses(
-        sections_hint, catalogue if contents_source == "pdf" else None, body_headings,
-    ) if sections_hint is not None else ()
-    return sections, contents_source, misses
+    return sections
 
 
 def extract_pdf(
@@ -466,14 +418,15 @@ def extract_pdf(
         for page in document.pages:
             original.append(page.extract_text())
             blocks.append(Block(page.page_number, ""))
-            blocks.extend(_page_blocks(page, clutter))
+            blocks.extend(_page_blocks(page, clutter, verify_headings=bool(sections_hint)))
             page.close()
     if not any(text.strip() for text in original):
         raise ValueError("no_text_layer")
-    sections, contents_source, misses = _sections(blocks, brands or [], sections_hint)
+    headings, misses = _match_headings(blocks, sections_hint or [])
+    sections = _sections(blocks, brands or [], headings)
     return Extraction(
         sections, "\n".join(original), len(original),
         sum(block.table == "rebuilt" for block in blocks),
         sum(block.table == "unverified" for block in blocks),
-        contents_source=contents_source, sections_hint_misses=misses,
+        contents_source="hint" if sections_hint else "none", sections_hint_misses=misses,
     )

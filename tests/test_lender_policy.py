@@ -43,7 +43,7 @@ def stream(body):
     return f"<< /Length {len(body)} >>\nstream\n".encode() + body + b"\nendstream"
 
 
-def pdf(*pages):
+def pdf(*pages, first_page_links=""):
     """Create a PDF from text lines or explicit PDF drawing operators."""
     number = len(pages)
     kids = " ".join(f"{6 + i * 2} 0 R" for i in range(number))
@@ -69,7 +69,8 @@ endcmap"""
             page = "".join(text_at(line, 40, 750 - 20 * j) for j, line in enumerate(page))
         objects.extend([
             (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] "
-             f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {7 + i * 2} 0 R >>").encode(),
+             f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {7 + i * 2} 0 R "
+             f"{first_page_links if i == 0 else ''}>>").encode(),
             stream(page.encode("cp1252")),
         ])
     output = b"%PDF-1.4\n"
@@ -181,11 +182,12 @@ def test_structure_and_clutter(policy_vault, with_toc):
               ["Across pages.", "Change history", "Prior limit was $50,000."]]
     if with_toc:
         pages[1].append("2 supporting documents are required.")
-    result = capture_pdf(pdf(*pages), dry_run=True)
-    assert result["status"] == ("current" if with_toc else "quarantined"), result
+    hint = [dict(zip(("number", "title"), heading.split(" ", 1), strict=True)) for heading in titles]
+    result = capture_pdf(pdf(*pages), dry_run=True, sections_hint=hint)
+    assert result["status"] == "current", result
     md = result["markdown"]
     sections = chapter_format.parse_chapter(md)
-    numbers = ["preamble", *(["toc"] if with_toc else []), "1", "1.2", "1.2.3", "1.2.3.4", "change-history"]
+    numbers = ["preamble", "1", "1.2", "1.2.3", "1.2.3.4"]
     assert [section["number"] for section in sections] == numbers
     assert [s["level"] for s in sections if s["number"][0].isdigit()] == [2, 3, 4, 5]
     assert [p for p in re.findall(r"<!-- p\.(\d+) -->", md)] == ["1", "2", "3"]
@@ -195,6 +197,7 @@ def test_structure_and_clutter(policy_vault, with_toc):
     assert "Across pages." in deepest["text"]
     assert "appllies" in md
     if with_toc:
+        assert "Table of Contents" in sections[0]["text"]
         assert "2 supporting documents are required." in deepest["text"]
     assert all(line not in md for line in clutter)
     assert "Prior limit was $50,000." in sections[-1]["text"]
@@ -383,13 +386,14 @@ def test_pdf_stored_once_and_markdown_writes_ledgered(policy_vault, monkeypatch)
     monkeypatch.setattr(server, "_schedule_reindex", reindexed.append)
     source = pdf(["Contents", "1 Rules ....... 2"], ["1 Rules", "Limit is 80%."])
     (root / "_log.md").write_text("Existing activity")
-    first = capture_pdf(source)
+    hint = [{"number": "1", "title": "Rules"}]
+    first = capture_pdf(source, sections_hint=hint)
     assert first["created"]
     source_path = config.LENDER_POLICY_STORE / first["source_path"]
     sidecar = source_path.with_suffix(".source.json")
     stored_original = source_path.stat()
     stored_sidecar = sidecar.stat()
-    second = capture_pdf(source, policy_id="02", retrieved_by="Second Retriever")
+    second = capture_pdf(source, policy_id="02", retrieved_by="Second Retriever", sections_hint=hint)
     assert second["created"]
     assert first["source_path"] == second["source_path"]
     assert source_path.parent == config.LENDER_POLICY_STORE / "WBC"
@@ -498,10 +502,11 @@ def test_legacy_alignment_and_insertion_locations(policy_vault):
 
 def test_40_page_capture_time(policy_vault, record_property):
     synthetic = pdf(*([f"{i} Policy part", f"Loan {i} stays below 95%."] for i in range(1, 41)))
+    hint = [{"number": str(i), "title": "Policy part"} for i in range(1, 41)]
     started = perf_counter()
-    result = capture_pdf(synthetic, dry_run=True)
+    result = capture_pdf(synthetic, dry_run=True, sections_hint=hint)
     elapsed = perf_counter() - started
-    assert result["status"] == "quarantined"
+    assert result["status"] == "current"
     assert len(chapter_format.parse_chapter(result["markdown"])) == 40
     record_property("synthetic_40_page_capture_seconds", round(elapsed, 4))
     print(f"40-page synthetic capture: {elapsed:.4f}s")
@@ -756,7 +761,8 @@ def test_pdf_leading_change_history_preserves_later_citations(policy_vault):
     ])
     assert result["status"] == "current"
     history, eligibility, exceptions = chapter_format.parse_chapter(result["markdown"])
-    assert (history["number"], history["pages"]) == ("change-history", (1, 1))
+    assert (history["number"], history["pages"]) == ("preamble", (1, 1))
+    assert "Change history\nAmended wording." in history["text"]
     assert (eligibility["sid"], eligibility["pages"]) == ("WBC-03.16-1", (2, 2))
     assert (exceptions["sid"], exceptions["pages"]) == ("WBC-03.16-2", (2, 2))
 
@@ -787,7 +793,8 @@ def test_brand_heading_keeps_marker_heading_and_sid_adjacent(policy_vault, kind)
 
 @pytest.mark.parametrize("fence", ["```", "~~~~text"])
 def test_literal_pdf_fence_preserves_hashes_and_change_report(policy_vault, fence):
-    old = capture_pdf(pdf(["1 Scope", fence, "2 Exceptions", "None allowed."]), policy_id="CREDIT")
+    hint = [{"number": "1", "title": "Scope"}, {"number": "2", "title": "Exceptions"}]
+    old = capture_pdf(pdf(["1 Scope", fence, "2 Exceptions", "None allowed."]), policy_id="CREDIT", sections_hint=hint)
     assert old["created"]
     original = (config.VAULT_PATH / old["path"]).read_text()
     first, second = chapter_format.parse_chapter(original)
@@ -795,7 +802,7 @@ def test_literal_pdf_fence_preserves_hashes_and_change_report(policy_vault, fenc
     assert all(chapter_format.section_hash(s["text"]) == s["hash"] for s in (first, second))
     updated = capture_pdf(
         pdf(["1 Scope", fence, "2 Exceptions", "2 exceptions allowed."]),
-        policy_id="CREDIT", amendment_date="2026-08-27", supersedes=old["path"], dry_run=True,
+        policy_id="CREDIT", amendment_date="2026-08-27", supersedes=old["path"], dry_run=True, sections_hint=hint,
     )
     assert updated["change_report"]["changed"] == [{
         "sid": "WBC-CREDIT-2", "old_hash": second["hash"],

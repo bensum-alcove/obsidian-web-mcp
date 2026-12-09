@@ -36,28 +36,23 @@ def test_pdf_without_contents_source_is_quarantined(policy_vault, pages):
     assert all(line in chapter.content for page in pages for line in page)
 
 
-def test_hint_anchors_policy_and_matches_contents_page_hashes(policy_vault):
+def test_hint_anchors_policy_and_preserves_contents_page(policy_vault):
     pages = history_pages()
     hint = [{"number": "4", "title": "Eligibility"}]
-    catalogued = capture_pdf(pdf(["Contents", "4 Eligibility ....... 5"], *pages), dry_run=True)
-    hinted = capture_pdf(pdf(*pages), sections_hint=hint)
+    printed = ["Contents", "4 Eligibility ....... 5"]
+    result = capture_pdf(pdf(printed, *pages), sections_hint=hint)
 
-    assert hinted["status"] == catalogued["status"] == "current"
-    assert hinted["extraction"]["contents_source"] == "hint"
-    assert catalogued["extraction"]["contents_source"] == "pdf"
-    assert hinted["created"]
-    markdown, _ = vault.read_file(hinted["path"])
-    assert frontmatter.loads(markdown)["extraction"] == hinted["extraction"]
-    supporting, eligibility = parse_chapter(markdown)
-    assert supporting["number"] in ("change-history", "preamble")
-    assert all(line in supporting["text"] for page in pages[:3] for line in page
-               if line != supporting["title"])
+    assert result["status"] == "current"
+    assert result["extraction"]["contents_source"] == "hint"
+    assert result["created"]
+    markdown, _ = vault.read_file(result["path"])
+    assert frontmatter.loads(markdown)["extraction"] == result["extraction"]
+    preamble, eligibility = parse_chapter(markdown)
+    assert preamble["number"] == "preamble"
+    assert all(line in preamble["text"] for page in [printed, *pages[:3]] for line in page)
     assert (eligibility["sid"], eligibility["title"], eligibility["pages"]) == (
-        "WBC-03.16-4", "Eligibility", (4, 4),
+        "WBC-03.16-4", "Eligibility", (5, 5),
     )
-    assert [section["hash"] for section in (supporting, eligibility)] == [
-        section["hash"] for section in parse_chapter(catalogued["markdown"]) if section["number"] != "toc"
-    ]
 
 
 def test_hint_keeps_other_numbered_lines_as_body_text(policy_vault):
@@ -70,10 +65,9 @@ def test_hint_keeps_other_numbered_lines_as_body_text(policy_vault):
         {"number": "2", "title": "Exceptions"},
     ], dry_run=True)
     assert result["status"] == "current"
-    preamble, eligibility, history, exceptions = parse_chapter(result["markdown"])
-    assert (preamble["number"], eligibility["number"], history["number"], exceptions["number"]) == (
-        "preamble", "1", "change-history", "2",
-    )
+    preamble, eligibility, exceptions = parse_chapter(result["markdown"])
+    assert [part["number"] for part in (preamble, eligibility, exceptions)] == ["preamble", "1", "2"]
+    assert "Change history\nPrior terms." in eligibility["text"]
     assert "1 Amended wording." in preamble["text"]
     assert "2 Clarified exceptions." in preamble["text"]
     assert "2 supporting documents are required." in eligibility["text"]
@@ -96,33 +90,113 @@ def test_hint_requires_every_heading_in_body_order(policy_vault, headings, misse
     assert all(heading in notes for heading in misses)
 
 
-@pytest.mark.parametrize("title", ["Eligibility", "Amended wording."], ids=["agrees", "disagrees"])
-def test_contents_page_wins_over_hint(policy_vault, title):
+def test_printed_contents_with_page_reference_cannot_supply_missing_heading(policy_vault):
+    printed = ["Contents", "1 Eligibility ....... 2"]
     result = capture_pdf(
-        pdf(["Contents", "1 Eligibility ....... 2"], ["1 Eligibility", "1 Amended wording."]),
-        sections_hint=[{"number": "1", "title": title}],
-        dry_run=True,
-    )
-    assert result["extraction"]["contents_source"] == "pdf"
-    assert result["status"] == ("current" if title == "Eligibility" else "quarantined")
-    sections = parse_chapter(result["markdown"])
-    assert [(section["number"], section["title"]) for section in sections] == [
-        ("toc", "Contents"), ("1", "Eligibility"),
-    ]
-    assert "1 Amended wording." in sections[-1]["text"]
-    if title != "Eligibility":
-        assert "sections_hint_mismatch" in result["extraction"]["qa_notes"]
-
-
-def test_plain_contents_page_takes_precedence_without_matching_body_headings(policy_vault):
-    result = capture_pdf(
-        pdf(["Contents", "1 Eligibility"], ["2 Exceptions", "Customers must qualify."]),
-        sections_hint=[{"number": "2", "title": "Exceptions"}],
+        pdf(printed, ["Customers must qualify."]),
+        sections_hint=[{"number": "1", "title": "Eligibility"}],
         dry_run=True,
     )
     assert result["status"] == "quarantined"
-    assert result["extraction"]["contents_source"] == "pdf"
     assert "sections_hint_mismatch" in result["extraction"]["qa_notes"]
-    contents, = parse_chapter(result["markdown"])
-    assert contents["number"] == "toc"
-    assert all(line in contents["text"] for line in ["1 Eligibility", "2 Exceptions"])
+    preamble, = parse_chapter(result["markdown"])
+    assert preamble["number"] == "preamble"
+    assert all(line in preamble["text"] for line in printed)
+
+
+def test_repeated_heading_is_ambiguous_without_a_unique_match(policy_vault):
+    result = capture_pdf(
+        pdf(["Contents", "1 Eligibility"], ["1 Eligibility", "Terms apply."]),
+        sections_hint=[{"number": "1", "title": "Eligibility"}],
+        dry_run=True,
+    )
+    assert result["status"] == "quarantined"
+    assert "Ambiguous heading in body: 1 Eligibility" in result["extraction"]["qa_notes"]
+    preamble, = parse_chapter(result["markdown"])
+    assert preamble["text"].count("1 Eligibility") == 2
+
+
+@pytest.mark.parametrize("body", [True, False])
+def test_internal_navigation_keeps_heading_text_in_preamble(policy_vault, body):
+    pages = [["Contents", "1 Eligibility"], ["1 Eligibility"] if body else ["Terms apply."]]
+    source = pdf(*pages, first_page_links=(
+        "/Annots [<< /Subtype /Link /Rect [39 725 110 742] /Dest [8 0 R /Fit] >>]"
+    ))
+    result = capture_pdf(source, sections_hint=[{"number": "1", "title": "Eligibility"}], dry_run=True)
+    preamble, *sections = parse_chapter(result["markdown"])
+    assert preamble["number"] == "preamble"
+    assert "1 Eligibility" in preamble["text"]
+    if body:
+        assert result["status"] == "current"
+        assert [section["number"] for section in sections] == ["1"]
+    else:
+        assert result["status"] == "quarantined"
+        assert "sections_hint_mismatch" in result["extraction"]["qa_notes"]
+        assert not sections
+
+
+def test_wrapped_heading_preserves_words_and_order(policy_vault):
+    result = capture_pdf(
+        pdf(["1 Eligibility and", "rules for applicants", "Terms apply."]),
+        sections_hint=[{"number": "1", "title": "Eligibility and rules for applicants"}],
+        dry_run=True,
+    )
+    assert result["status"] == "current"
+    section, = parse_chapter(result["markdown"])
+    assert section["title"] == "Eligibility and rules for applicants"
+    assert section["text"].endswith("Terms apply.")
+
+
+def test_unlabelled_and_punctuated_headings_keep_their_printed_text(policy_vault):
+    result = capture_pdf(
+        pdf(["Key rules", "1. Eligibility", "Terms apply."]),
+        sections_hint=[{"number": "", "title": "Key rules"}, {"number": "1.", "title": "Eligibility"}],
+        dry_run=True,
+    )
+    assert result["status"] == "current"
+    rules, eligibility = parse_chapter(result["markdown"])
+    assert (rules["number"], rules["title"]) == ("heading-key-rules", "Key rules")
+    assert (eligibility["number"], eligibility["title"], eligibility["level"]) == ("1.", "Eligibility", 2)
+
+
+def test_contents_steps_without_hint_keep_all_text_in_preamble(policy_vault):
+    lines = ["Contents", "1 Mix", "2 Wait"]
+    result = capture_pdf(pdf(lines), dry_run=True)
+    assert result["status"] == "quarantined"
+    assert "no_contents_source" in result["extraction"]["qa_notes"]
+    preamble, = parse_chapter(result["markdown"])
+    assert preamble["number"] == "preamble"
+    assert all(line in preamble["text"] for line in lines)
+
+
+def test_hint_is_the_only_section_source_with_printed_contents(policy_vault):
+    printed = ["Contents", "1 Eligibility ....... 2", "2 Exceptions ....... 2"]
+    result = capture_pdf(
+        pdf(printed, ["1 Eligibility", "2 Exceptions", "Terms apply."]),
+        sections_hint=[{"number": "2", "title": "Exceptions"}],
+        dry_run=True,
+    )
+    assert result["status"] == "current"
+    assert result["extraction"]["contents_source"] == "hint"
+    preamble, exceptions = parse_chapter(result["markdown"])
+    assert [preamble["number"], exceptions["number"]] == ["preamble", "2"]
+    assert all(line in preamble["text"] for line in [*printed, "1 Eligibility"])
+
+
+@pytest.mark.parametrize("title,status", [("Eligibility   rules", "current"), ("Eligibility rules 2 terms", "quarantined")])
+def test_heading_match_normalises_only_whitespace(policy_vault, title, status):
+    result = capture_pdf(
+        pdf(["1 Eligibility rules ² terms" if status == "quarantined" else "1 Eligibility rules"]),
+        sections_hint=[{"number": "1", "title": title}],
+        dry_run=True,
+    )
+    assert result["status"] == status
+    if status == "quarantined":
+        assert "sections_hint_mismatch" in result["extraction"]["qa_notes"]
+
+
+def test_duplicate_hint_reports_mismatch(policy_vault):
+    hint = {"number": "1", "title": "Eligibility"}
+    result = capture_pdf(pdf(["1 Eligibility", "Eligibility applies."]), sections_hint=[hint, hint], dry_run=True)
+    assert result["status"] == "quarantined"
+    assert "sections_hint_mismatch" in result["extraction"]["qa_notes"]

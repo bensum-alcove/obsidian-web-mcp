@@ -1,4 +1,4 @@
-"""Regression witnesses for PDF column assignments and history citations."""
+"""Regression witnesses for PDF column assignments and history text retention."""
 
 import pytest
 
@@ -70,17 +70,14 @@ def test_numbered_history_keeps_policy_anchors(policy_vault, with_toc):
     opening = ["Change history", "1 Amended wording."]
     if with_toc:
         opening = ["Contents", "1 Eligibility ....... 2", "2 Exceptions ....... 2", *opening]
-    result = capture_pdf(pdf(opening, ["1 Eligibility", "2 Exceptions"]), dry_run=True)
-    if not with_toc:
-        assert result["status"] == "quarantined"
-        assert "no_contents_source" in result["extraction"]["qa_notes"]
-        assert all(line in result["markdown"] for line in [*opening, "1 Eligibility", "2 Exceptions"])
-        return
+    result = capture_pdf(pdf(opening, ["1 Eligibility", "2 Exceptions"]), dry_run=True, sections_hint=[
+        {"number": "1", "title": "Eligibility"}, {"number": "2", "title": "Exceptions"},
+    ])
     assert result["status"] == "current"
     sections = parse_chapter(result["markdown"])
-    history, eligibility, exceptions = sections[-3:]
-    assert (history["number"], history["pages"]) == ("change-history", (1, 1))
-    assert "1 Amended wording." in history["text"]
+    history, eligibility, exceptions = sections
+    assert (history["number"], history["pages"]) == ("preamble", (1, 1))
+    assert all(line in history["text"] for line in opening)
     assert (eligibility["sid"], eligibility["title"], eligibility["pages"]) == (
         "WBC-03.16-1", "Eligibility", (2, 2),
     )
@@ -106,13 +103,7 @@ def test_history_boundary_without_contents(policy_vault, history_entries, break_
     assert result["status"] == "quarantined"
     assert "no_contents_source" in result["extraction"]["qa_notes"]
     assert all(line in result["markdown"] for line in [*history_entries, *headings])
-    if len(history_entries) > 1:
-        return
-    history, *policy = parse_chapter(result["markdown"])
-    assert history["sid"] == "WBC-03.16-change-history"
-    assert history["pages"] == (1, len(pages))
-    assert all(entry in history["text"] for entry in history_entries)
-    assert [(part["sid"], part["title"], part["pages"]) for part in policy] == [
-        (f"WBC-03.16-{i}", heading.split(" ", 1)[1], (len(pages), len(pages)))
-        for i, heading in enumerate(headings, start=1)
-    ]
+    preamble, = parse_chapter(result["markdown"])
+    assert preamble["number"] == "preamble"
+    assert preamble["pages"] == (1, len(pages))
+    assert all(line in preamble["text"] for line in ["Change history", *history_entries, *headings])

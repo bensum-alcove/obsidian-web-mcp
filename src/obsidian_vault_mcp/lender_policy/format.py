@@ -8,7 +8,7 @@ from typing import NotRequired, TypedDict
 import yaml
 
 COMMENTS = re.compile(r"<!--.*?-->", re.DOTALL)
-NUMBER = r"(?:[0-9]+(?:\.[0-9]+)*|[^\W\d_][^\W_]*(?:-[^\W_]+)*)"
+NUMBER = r"(?:[0-9]+(?:\.[0-9]+)*[.)]?|[^\W\d_][^\W_]*(?:-[^\W_]+)*)"
 HEADING = re.compile(
     rf"(?P<level>#{{2,6}}) (?P<code>[A-Z0-9]+) (?P<policy_id>[\w.-]+) "
     rf"§(?P<number>{NUMBER}) (?P<title>.+)"
@@ -154,7 +154,7 @@ def render_body(meta: dict, sections: list[SectionInput]) -> str:
         number, title, text = section["number"], section["title"], section["text"]
         pages = section["pages"]
         page_range = f" | pages: {pages[0]}-{pages[1]}" if pages else ""
-        level = "#" * section.get("level", min(number.count(".") + 2, 6))
+        level = "#" * section.get("level", min(number.rstrip(".").count(".") + 2, 6))
         lines.extend([
             *map(brand_marker, section.get("heading_brands", [])),
             f"{level} {code} {policy_id} §{number} {title}",
