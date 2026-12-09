@@ -182,7 +182,7 @@ def test_structure_and_clutter(policy_vault, with_toc):
     if with_toc:
         pages[1].append("2 supporting documents are required.")
     result = capture_pdf(pdf(*pages), dry_run=True)
-    assert result["status"] == "current", result
+    assert result["status"] == ("current" if with_toc else "quarantined"), result
     md = result["markdown"]
     sections = chapter_format.parse_chapter(md)
     numbers = ["preamble", *(["toc"] if with_toc else []), "1", "1.2", "1.2.3", "1.2.3.4", "change-history"]
@@ -223,7 +223,8 @@ def test_renderer_parser_round_trip():
 
 
 def test_merged_cells_and_ticks(policy_vault):
-    result = capture_pdf(table_pdf(), dry_run=True)
+    result = capture_pdf(table_pdf(), dry_run=True,
+                         sections_hint=[{"number": "1", "title": "Table evidence"}])
     assert result["status"] == "current", result
     assert result["extraction"]["tables_rebuilt"] == 1
     assert "| Eligible products | Eligible products |" in result["markdown"]
@@ -231,7 +232,8 @@ def test_merged_cells_and_ticks(policy_vault):
 
 
 def test_unmappable_table_keeps_text_and_quarantines(policy_vault):
-    result = capture_pdf(table_pdf(incomplete=True), dry_run=True)
+    result = capture_pdf(table_pdf(incomplete=True), dry_run=True,
+                         sections_hint=[{"number": "1", "title": "Table evidence"}])
     assert result["status"] == "quarantined", result
     assert result["extraction"]["tables_unverified"] == 1
     assert result["extraction"]["numeric_check"] == "passed"
@@ -367,7 +369,8 @@ def test_dropped_number_quarantines(policy_vault, monkeypatch):
         return result
 
     monkeypatch.setattr(capture, "extract_pdf", extraction_with_dropped_number)
-    result = capture_pdf(pdf(["1 Rules", "Income at least $1,250."]))
+    result = capture_pdf(pdf(["1 Rules", "Income at least $1,250."]),
+                         sections_hint=[{"number": "1", "title": "Rules"}])
     assert result["status"] == "quarantined"
     assert result["extraction"]["numeric_check"] == "failed"
     assert "$1250: PDF 1, capture 0" in result["extraction"]["qa_notes"]
@@ -378,7 +381,7 @@ def test_pdf_stored_once_and_markdown_writes_ledgered(policy_vault, monkeypatch)
     events, reindexed = [], []
     monkeypatch.setattr(mutation_ledger, "record", events.append)
     monkeypatch.setattr(server, "_schedule_reindex", reindexed.append)
-    source = pdf(["1 Rules", "Limit is 80%."])
+    source = pdf(["Contents", "1 Rules ....... 2"], ["1 Rules", "Limit is 80%."])
     (root / "_log.md").write_text("Existing activity")
     first = capture_pdf(source)
     assert first["created"]
@@ -498,7 +501,7 @@ def test_40_page_capture_time(policy_vault, record_property):
     started = perf_counter()
     result = capture_pdf(synthetic, dry_run=True)
     elapsed = perf_counter() - started
-    assert result["status"] == "current"
+    assert result["status"] == "quarantined"
     assert len(chapter_format.parse_chapter(result["markdown"])) == 40
     record_property("synthetic_40_page_capture_seconds", round(elapsed, 4))
     print(f"40-page synthetic capture: {elapsed:.4f}s")
@@ -748,7 +751,9 @@ def test_html_hidden_table_cells_keep_their_column_spans(policy_vault):
 def test_pdf_leading_change_history_preserves_later_citations(policy_vault):
     doc = pdf(["Change history", "Amended wording."],
               ["1 Eligibility", "Customers must qualify.", "2 Exceptions", "None allowed."])
-    result = capture_pdf(doc, dry_run=True)
+    result = capture_pdf(doc, dry_run=True, sections_hint=[
+        {"number": "1", "title": "Eligibility"}, {"number": "2", "title": "Exceptions"},
+    ])
     assert result["status"] == "current"
     history, eligibility, exceptions = chapter_format.parse_chapter(result["markdown"])
     assert (history["number"], history["pages"]) == ("change-history", (1, 1))
@@ -764,7 +769,9 @@ def test_brand_heading_keeps_marker_heading_and_sid_adjacent(policy_vault, kind)
     )
     if kind == "pdf":
         result = capture_pdf(pdf(["1 Eligibility", "General rules.", "2 WBC Brand Only",
-                                  "Loan restrictions apply."]), dry_run=True)
+                                  "Loan restrictions apply."]), dry_run=True, sections_hint=[
+            {"number": "1", "title": "Eligibility"}, {"number": "2", "title": "WBC Brand Only"},
+        ])
     else:
         result = capture_html(b"<h2>1 Eligibility</h2><p>General rules.</p>"
                               b"<h2>2 WBC Brand Only</h2><p>Loan restrictions apply.</p>", dry_run=True)

@@ -10,7 +10,8 @@ def capture_layout(rows, *, leading=22):
     drawing = text_at("1 Eligibility", 40, 750)
     for y, row in enumerate(rows):
         drawing += "".join(text_at(text, x, 710 - y * leading) for text, x in row)
-    result = capture_pdf(pdf(drawing), dry_run=True)
+    result = capture_pdf(pdf(drawing), dry_run=True,
+                         sections_hint=[{"number": "1", "title": "Eligibility"}])
     section, = parse_chapter(result["markdown"])
     assert section["hash"] == section_hash(section["text"])
     assert result["extraction"]["numeric_check"] == "passed"
@@ -72,7 +73,7 @@ def test_numbered_history_keeps_policy_anchors(policy_vault, with_toc):
     result = capture_pdf(pdf(opening, ["1 Eligibility", "2 Exceptions"]), dry_run=True)
     if not with_toc:
         assert result["status"] == "quarantined"
-        assert "1 Amended wording." in result["extraction"]["qa_notes"]
+        assert "no_contents_source" in result["extraction"]["qa_notes"]
         assert all(line in result["markdown"] for line in [*opening, "1 Eligibility", "2 Exceptions"])
         return
     assert result["status"] == "current"
@@ -102,14 +103,11 @@ def test_history_boundary_without_contents(policy_vault, history_entries, break_
                  [*history_entries[break_at:], *headings]]
     result = capture_pdf(pdf(*pages), dry_run=True)
     assert result["extraction"]["numeric_check"] == "passed"
+    assert result["status"] == "quarantined"
+    assert "no_contents_source" in result["extraction"]["qa_notes"]
+    assert all(line in result["markdown"] for line in [*history_entries, *headings])
     if len(history_entries) > 1:
-        assert result["status"] == "quarantined"
-        notes = result["extraction"]["qa_notes"]
-        assert "history_heading_boundary_uncertain" in notes
-        assert all(entry in notes for entry in history_entries)
-        assert all(line in result["markdown"] for line in [*history_entries, *headings])
         return
-    assert result["status"] == "current"
     history, *policy = parse_chapter(result["markdown"])
     assert history["sid"] == "WBC-03.16-change-history"
     assert history["pages"] == (1, len(pages))

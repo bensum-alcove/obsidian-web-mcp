@@ -18,10 +18,8 @@ def test_numbered_opening_history_without_final_punctuation(policy_vault):
     chapter = frontmatter.loads(markdown)
     assert chapter["status"] == "quarantined"
     assert chapter["extraction"] == result["extraction"]
-    notes = chapter["extraction"]["qa_notes"]
-    assert "history_heading_boundary_uncertain" in notes
+    assert "no_contents_source" in chapter["extraction"]["qa_notes"]
     for line in ["1 Amended wording", "2 Clarified exceptions", "3 Updated dates"]:
-        assert line in notes
         assert line in chapter.content
     for line in ["1 Eligibility", "2 Exceptions", "3 Valuation"]:
         assert line in chapter.content
@@ -33,9 +31,12 @@ def test_numbered_policy_title_may_end_in_question_mark(policy_vault, ending):
         ["Change history", "An eligibility rule changed."],
         [f"1 Who is eligible{ending}", "Applicants must satisfy the criteria.", "2 Exceptions"],
     )
-    result = capture_pdf(source, dry_run=True)
+    result = capture_pdf(source, dry_run=True, sections_hint=[
+        {"number": "1", "title": f"Who is eligible{ending}"},
+        {"number": "2", "title": "Exceptions"},
+    ])
     assert result["status"] == "current"
-    assert "history_heading_boundary_uncertain" not in result["extraction"]["qa_notes"]
+    assert result["extraction"]["qa_notes"] == ""
     history, *policy = parse_chapter(result["markdown"])
     assert [(section["sid"], section["title"], section["pages"]) for section in policy] == [
         ("WBC-03.16-1", f"Who is eligible{ending}", (2, 2)),
@@ -55,7 +56,7 @@ def test_contents_anchors_policy_after_numbered_opening_history(policy_vault, co
     source = pdf(*pages)
     result = capture_pdf(source, dry_run=True)
     assert result["status"] == "current"
-    assert "history_heading_boundary_uncertain" not in result["extraction"]["qa_notes"]
+    assert result["extraction"]["qa_notes"] == ""
     first, second, *policy = parse_chapter(result["markdown"])
     toc, history = (first, second) if contents_first else (second, first)
     assert toc["number"] == "toc"
@@ -76,9 +77,8 @@ def test_numbered_history_after_unnumbered_intro(policy_vault):
         ["1 Eligibility", "Customers must qualify."],
     ), dry_run=True)
     assert result["status"] == "quarantined"
-    notes = result["extraction"]["qa_notes"]
-    assert "history_heading_boundary_uncertain" in notes
-    assert "1 Amended wording" in notes
+    assert "no_contents_source" in result["extraction"]["qa_notes"]
+    assert "1 Amended wording" in result["markdown"]
 
 
 def test_contents_number_stays_reserved_if_policy_heading_is_missing(policy_vault):
