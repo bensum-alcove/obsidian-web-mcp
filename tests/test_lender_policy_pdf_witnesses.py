@@ -14,7 +14,7 @@ def capture_layout(rows, *, leading=22):
                          sections_hint=[{"number": "1", "title": "Eligibility"}])
     section, = parse_chapter(result["markdown"])
     assert section["hash"] == section_hash(section["text"])
-    assert result["extraction"]["verbatim_check"] == "passed"
+    assert result["extraction"]["second_reader_check"] == "passed"
     return result, section
 
 
@@ -100,7 +100,7 @@ def test_history_boundary_without_contents(policy_vault, history_entries, break_
         pages = [["Change history", *history_entries[:break_at]],
                  [*history_entries[break_at:], *headings]]
     result = capture_pdf(pdf(*pages), dry_run=True)
-    assert result["extraction"]["verbatim_check"] == "passed"
+    assert result["extraction"]["second_reader_check"] == "passed"
     assert result["status"] == "current"
     assert "no_contents_source" in result["extraction"]["qa_notes"]
     assert all(line in result["markdown"] for line in [*history_entries, *headings])
@@ -109,3 +109,44 @@ def test_history_boundary_without_contents(policy_vault, history_entries, break_
         (f"p{n}", (n, n)) for n in range(1, len(pages) + 1)
     ]
     assert all(line in section["text"] for page, section in zip(pages, sections, strict=True) for line in page)
+
+
+def test_staggered_prose_keeps_words(policy_vault):
+    drawing = (
+        text_at("Limit is 67% on this line", 40, 750)
+        + text_at("x", 300, 747)
+        + text_at("Amount is $350 on the next line", 41, 744)
+    )
+    result = capture_pdf(pdf(drawing), dry_run=True)
+    text = parse_chapter(result["markdown"])[0]["text"]
+    assert "Limit is 67% on this line" in " ".join(text.split())
+    assert "Amount is $350 on the next line" in text
+
+
+def test_gap_keeps_list_number_separate(policy_vault):
+    drawing = text_at("2.", 40, 750) + text_at("135% threshold", 51, 750)
+    result = capture_pdf(pdf(drawing), dry_run=True)
+    assert "2. 135%" in parse_chapter(result["markdown"])[0]["text"]
+
+
+def test_raised_note_keeps_postcode_separate(policy_vault):
+    drawing = (
+        text_at("Postcode", 40, 750) + text_at("4628", 205, 750)
+        + text_at("3", 227.24, 753).replace("10 Tf", "5 Tf")
+        + text_at("Next", 405, 750)
+    )
+    result = capture_pdf(pdf(drawing), dry_run=True)
+    text = parse_chapter(result["markdown"])[0]["text"]
+    assert "46283" not in text
+    assert "4628" in text and "3" in text
+
+
+def test_oldstyle_digits_and_off_page_notes(policy_vault):
+    drawing = (
+        text_at("~25% target", 40, 750).replace("/F1", "/F2")
+        + text_at("Authoring notes", 610, 750)
+    )
+    result = capture_pdf(pdf(drawing, glyph="F731"), dry_run=True)
+    text = parse_chapter(result["markdown"])[0]["text"]
+    assert "125% target" in text
+    assert "Authoring notes" not in text

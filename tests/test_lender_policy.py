@@ -19,7 +19,7 @@ from obsidian_vault_mcp import config, mutation_ledger, server, vault
 from obsidian_vault_mcp.access_context import AccessContext, access_context
 from obsidian_vault_mcp.lender_policy import capture, extract, format as chapter_format, source_store
 from obsidian_vault_mcp.lender_policy.legacy import policy_legacy_diff
-from obsidian_vault_mcp.lender_policy.qa import verbatim_qa
+from obsidian_vault_mcp.lender_policy.qa import second_reader_qa
 
 VECTORS = [
     ("LVR ≤80% - LMI and LMI waivers are not available\n",
@@ -43,20 +43,20 @@ def stream(body):
     return f"<< /Length {len(body)} >>\nstream\n".encode() + body + b"\nendstream"
 
 
-def pdf(*pages, first_page_links=""):
+def pdf(*pages, first_page_links="", glyph="221A"):
     """Create a PDF from text lines or explicit PDF drawing operators."""
     number = len(pages)
     kids = " ".join(f"{6 + i * 2} 0 R" for i in range(number))
-    cmap = b"""begincmap
+    cmap = f"""begincmap
 /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
 /CMapName /Fixture def /CMapType 2 def
 1 begincodespacerange
 <00> <FF>
 endcodespacerange
 1 beginbfchar
-<7E> <221A>
+<7E> <{glyph}>
 endbfchar
-endcmap"""
+endcmap""".encode()
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         f"<< /Type /Pages /Count {number} /Kids [{kids}] >>".encode(),
@@ -238,7 +238,7 @@ def test_incomplete_table_keeps_text_and_is_current(policy_vault):
                          sections_hint=[{"number": "1", "title": "Table evidence"}])
     assert result["status"] == "current", result
     assert result["extraction"]["tables_marked"] == 1
-    assert result["extraction"]["verbatim_check"] == "passed"
+    assert result["extraction"]["second_reader_check"] == "passed"
     assert chapter_format.TABLE_MARKER.format(1) in result["markdown"]
     assert "```text" in result["markdown"]
     assert "$20,000" in result["markdown"]
@@ -354,9 +354,9 @@ def test_pdf_and_date_refusals(policy_vault, monkeypatch):
     assert capture_pdf(synthetic)["error"] == "lender_policy_root_missing"
 
 
-def test_verbatim_check_detects_order_loss_and_numeric_changes():
+def test_second_reader_detects_order_loss_and_numeric_changes():
     source = "1 Rate\n$1,000.25 and 8–10%, then $1,000.25."
-    extracted = extract.Extraction([], source, 1, contents_source="hint", source_pages=(source,))
+    source_pdf = pdf(source.splitlines())
     body = """# H1
 
 > 55 banner
@@ -366,8 +366,8 @@ def test_verbatim_check_detects_order_loss_and_numeric_changes():
 <!-- p.1 -->
 $1,000.25 and 8–10%, then $1,000.25.
 """
-    check, note = verbatim_qa(extracted, body, source_kind="pdf")
-    assert check["verbatim_check"] == "passed"
+    check, note = second_reader_qa(source_pdf, body, section_kind="hint", page_count=1)
+    assert check["second_reader_check"] == "passed"
     assert check["source_tokens"] == check["capture_tokens"]
     assert note == ""
     for altered in (
@@ -376,9 +376,9 @@ $1,000.25 and 8–10%, then $1,000.25.
         body.replace("1,000.25", "1000.25", 1),
         body.replace("$1,000.25", "$-1,000.25", 1),
     ):
-        check, note = verbatim_qa(extracted, altered, source_kind="pdf")
-        assert check["verbatim_check"] == "failed"
-        assert note.startswith("p.1: verbatim text mismatch")
+        check, note = second_reader_qa(source_pdf, altered, section_kind="hint", page_count=1)
+        assert check["second_reader_check"] == "failed"
+        assert note.startswith("second_reader_mismatch: p.1: token")
 
 
 def test_dropped_number_quarantines(policy_vault, monkeypatch):
@@ -394,8 +394,8 @@ def test_dropped_number_quarantines(policy_vault, monkeypatch):
     result = capture_pdf(pdf(["1 Rules", "Income at least $1,250."]),
                          sections_hint=[{"number": "1", "title": "Rules"}])
     assert result["status"] == "quarantined"
-    assert result["extraction"]["verbatim_check"] == "failed"
-    assert "p.1: verbatim text mismatch" in result["extraction"]["qa_notes"]
+    assert result["extraction"]["second_reader_check"] == "failed"
+    assert "second_reader_mismatch: p.1: token" in result["extraction"]["qa_notes"]
 
 
 def test_pdf_stored_once_and_markdown_writes_ledgered(policy_vault, monkeypatch):
@@ -617,7 +617,7 @@ def test_html_structure_and_visible_text(policy_vault):
     </body></html>""".encode("utf-8")
     result = capture_html(source, dry_run=True)
     assert result["status"] == "current", result
-    assert result["extraction"]["verbatim_check"] == "passed"
+    assert result["extraction"]["second_reader_check"] == "passed"
     md = result["markdown"]
     sections = chapter_format.parse_chapter(md)
     assert [(entry["number"], entry["level"], entry["pages"]) for entry in sections] == [
@@ -641,7 +641,7 @@ def test_html_ragged_table_keeps_source_cell_order(policy_vault):
     )
     result = capture_html(source, dry_run=True)
     assert result["status"] == "current"
-    assert result["extraction"]["verbatim_check"] == "passed"
+    assert result["extraction"]["second_reader_check"] == "passed"
     assert "<tr><th>A</th><th>B</th></tr><tr><td>80% -<br>7 years</td></tr>" in result["markdown"]
 
 
@@ -680,8 +680,8 @@ def test_html_visible_number_dropped_from_capture_quarantines(policy_vault, monk
     monkeypatch.setattr(capture, "extract_html", extraction_with_dropped_number)
     result = capture_html(b"<h1>Rules</h1><p>Limit is 88%.</p>", dry_run=True)
     assert result["status"] == "quarantined"
-    assert result["extraction"]["verbatim_check"] == "failed"
-    assert "HTML: verbatim text mismatch" in result["extraction"]["qa_notes"]
+    assert result["extraction"]["second_reader_check"] == "failed"
+    assert "second_reader_mismatch: HTML: token" in result["extraction"]["qa_notes"]
 
 
 def test_retrieved_date_filename_and_sidecar(policy_vault):
@@ -773,7 +773,7 @@ def test_html_hidden_table_cells_are_omitted(policy_vault):
     )
     result = capture_html(doc, dry_run=True)
     assert result["status"] == "current"
-    assert result["extraction"]["verbatim_check"] == "passed"
+    assert result["extraction"]["second_reader_check"] == "passed"
     assert "<tr><th>Investor</th></tr>" in result["markdown"]
     assert "<tr><td>Guarantor required</td></tr>" in result["markdown"]
     assert "Standard 123" not in result["markdown"]
@@ -836,7 +836,7 @@ def test_literal_pdf_fence_preserves_hashes_and_change_report(policy_vault, fenc
         "new_hash": chapter_format.section_hash("2 exceptions allowed."),
     }]
     assert updated["change_report"]["unchanged_count"] == 1
-    assert updated["extraction"]["verbatim_check"] == "passed"
+    assert updated["extraction"]["second_reader_check"] == "passed"
 
 
 def test_capture_recovers_missing_log_entry_once_on_concurrent_retry(policy_vault, monkeypatch):
@@ -891,7 +891,7 @@ def test_captured_pdf_table_retains_layout_and_numbers(policy_vault):
     section, = chapter_format.parse_chapter(result["markdown"])
     assert "> Table as laid out on page 1, check the original before relying on its layout." in section["text"]
     assert len(re.findall(r"12 +months", section["text"])) == section["text"].count("$20,000") == 1
-    assert result["extraction"]["verbatim_check"] == "passed"
+    assert result["extraction"]["second_reader_check"] == "passed"
 
 
 def test_mismatched_pdf_hint_cites_each_page(policy_vault):
@@ -912,3 +912,28 @@ def test_pdf_content_without_extracted_text_quarantines(policy_vault):
     assert result["status"] == "quarantined"
     assert "p.2: page has content but yielded no text" in result["extraction"]["qa_notes"]
     assert "p.3: page has content" not in result["extraction"]["qa_notes"]
+
+
+def test_collapsed_disclosures_keep_policy_text(policy_vault, monkeypatch):
+    monkeypatch.setattr(config, "LENDER_POLICY_CLUTTER_LINES", "Portal feedback")
+    result = capture_html(b"""
+        <main><h1>Terms</h1>
+        <button aria-expanded="false" aria-controls="limits limits2">Limits</button>
+        <div id="limits" aria-hidden="true"><p>Threshold 69%.</p></div>
+        <div id="limits2" hidden><p>Limit $4 million.</p></div>
+        <broker-accordion><section>
+            <button aria-expanded="false">Exceptions</button>
+            <div class="accordion__content" aria-hidden="true"><p>Cap 94%.</p></div>
+        </section></broker-accordion>
+        <div hidden>Unrelated controls</div>
+        <div id="cookie-banner">Cookies</div><p>Portal feedback</p>
+        </main>
+        """, dry_run=True)
+    text = chapter_format.parse_chapter(result["markdown"])[0]["text"]
+    assert "Threshold 69%" in text
+    assert "Limit $4 million" in text
+    assert "Cap 94%" in text
+    assert "Unrelated controls" not in text
+    assert "Cookies" not in text
+    assert "Portal feedback" not in text
+    assert result["status"] == "current"

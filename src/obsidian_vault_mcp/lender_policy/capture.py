@@ -17,7 +17,7 @@ from ..tools.write import vault_append
 from .extract import SectionHint, extract_pdf
 from .extract_html import extract_html
 from .format import parse_chapter, render_chapter, section_hash
-from .qa import verbatim_qa
+from .qa import second_reader_qa
 from .source_store import read_staged, store_original
 from .writer import create_base_file, exact_vault_path, path_component
 
@@ -256,10 +256,11 @@ def policy_capture(
             raise ValueError("capture_log_is_not_a_file")
 
         patterns = _brand_patterns(f"{lender}/_manifest.md", lender_code)
+        clutter = frozenset((config.LENDER_POLICY_CLUTTER_LINES or "").splitlines())
         if source_kind == "pdf":
             extracted = extract_pdf(data, title=title, brands=patterns, sections_hint=sections_hint)
         else:
-            extracted = extract_html(data, brands=patterns)
+            extracted = extract_html(data, brands=patterns, clutter=clutter)
         now = datetime.now(_AEST)
         meta = {
             "type": "lender-policy",
@@ -302,8 +303,9 @@ def policy_capture(
             "client_applications": [],
             "read_policy": "section-only",
         }
-        check, mismatch = verbatim_qa(
-            extracted, render_chapter(meta, extracted.sections), source_kind=source_kind,
+        check, mismatch = second_reader_qa(
+            data, render_chapter(meta, extracted.sections), section_kind=extracted.contents_source,
+            page_count=extracted.pages, heading_pages=extracted.heading_pages, clutter=clutter,
         )
         notes = [
             f"p.{page}: page has content but yielded no text"

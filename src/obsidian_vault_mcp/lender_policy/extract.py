@@ -2,17 +2,22 @@
 
 from dataclasses import dataclass
 from io import BytesIO
-from itertools import chain, pairwise
+from itertools import pairwise
 import re
 from typing import Literal, TypedDict
 
 import pdfplumber
 from pdfplumber.page import Page
-from pdfplumber.utils.text import TextMap
+from pdfplumber.utils.text import WordExtractor
 
 from .format import FENCE, NUMBER, TABLE_MARKER, SectionInput, brand_marker
 
 LAYOUT_X_DENSITY = 4
+_DIGIT_GLYPHS = str.maketrans({0xF730 + digit: str(digit) for digit in range(10)})
+
+
+def pdf_digits(text: str) -> str:
+    return text.translate(_DIGIT_GLYPHS)
 _NUMBERED = re.compile(r"^([0-9]+(?:\.[0-9]+)*)\s+(.+)$")
 _TOC_LABEL = re.compile(r"(?:table of )?contents:?", re.IGNORECASE)
 _CHANGE_LABEL = re.compile(
@@ -38,13 +43,12 @@ class SectionHint(TypedDict):
 @dataclass(frozen=True)
 class Extraction:
     sections: list[SectionInput]
-    source_text: str
     pages: int | None
     tables_marked: int = 0
     contents_source: Literal["hint", "page", "html"] = "html"
     sections_hint_misses: tuple[str, ...] = ()
-    source_pages: tuple[str, ...] = ()
     pages_without_text: tuple[int, ...] = ()
+    heading_pages: tuple[tuple[str, int], ...] = ()
 
 
 def _inside(char: dict, bounds: tuple) -> bool:
@@ -175,26 +179,64 @@ def _table_layout(text: str, page: int) -> str:
     return f"\n{TABLE_MARKER.format(page)}\n{fence}text\n{text}\n{fence}\n"
 
 
-def _page_blocks(page: Page, layout: TextMap, *, verify_headings: bool) -> list[Block]:
-    # Use the same character map as extract_text(layout=True). Table detection
-    # labels rows in this stream, so even text alongside a table stays in order.
-    bounds = [table.bbox for table in page.find_tables()]
-    glyphs: list[dict] = []
-    row = 0
-    rows = layout.as_string.split("\n")
+def _line_words(chars: list[dict]) -> list[dict]:
+    # Connect ordinary glyphs at a font-relative distance. Raised footnote
+    # digits can touch the preceding number while sitting on a different baseline.
+    ordered = sorted(chars, key=lambda char: char["x0"])
+    spaced = [ordered[0]]
+    for left, right in pairwise(ordered):
+        if (left["text"].isdigit() and right["text"].isdigit()
+                and abs(left["matrix"][5] - right["matrix"][5]) > 1
+                and min(left["size"], right["size"]) < 0.8 * max(left["size"], right["size"])):
+            spaced.append({**right, "text": " "})
+        spaced.append(right)
+    reader = WordExtractor(x_tolerance_ratio=0.25)
+    return [reader.merge_chars(word)
+            for word in reader.iter_chars_to_words(spaced, "ltr")]
+
+
+def _page_lines(chars: list[dict], bounds: list[tuple]) -> list[dict]:
+    rows: list[list[dict]] = []
+    for char in sorted((c for c in chars if c["text"].strip() or c["text"] == " "),
+                       key=lambda c: c["top"]):
+        # Anchor the tolerance to the start of a row. Chaining nearby tops
+        # across columns can join two of the rows in a stacked paragraph.
+        if not rows or char["top"] - rows[-1][0]["top"] > 3:
+            rows.append([])
+        rows[-1].append(char)
+
     lines = []
-    for text, char in chain(layout.tuples, (("\n", None),)):
-        if text == "\n":
-            if glyphs:
-                lines.append({
-                    "row": row, "chars": glyphs, "text": rows[row].strip(),
-                    "top": min(c["top"] for c in glyphs),
-                    "ruled": any(_inside(c, box) for box in bounds for c in glyphs),
-                })
-            row += 1
-            glyphs = []
-        elif char is not None and text.strip() and (not glyphs or glyphs[-1] is not char):
-            glyphs.append(char)
+    for row in rows:
+        words = _line_words(row)
+        if not words:
+            continue
+        glyphs = sorted((c for c in row if c["text"].strip()), key=lambda c: c["x0"])
+        lines.append({
+            "words": words, "chars": glyphs, "text": " ".join(word["text"] for word in words),
+            "top": row[0]["top"],
+            "ruled": any(_inside(c, box) for box in bounds for c in glyphs),
+        })
+    return lines
+
+
+def _layout_run(lines: list[dict], left: float) -> str:
+    rows = []
+    for line in lines:
+        if rows:
+            gap = round((line["top"] - previous_top) / 13)
+            rows.extend([""] * max(0, gap - 1))
+        previous_top = line["top"]
+        row = ""
+        for word in line["words"]:
+            start = round((word["x0"] - left) / LAYOUT_X_DENSITY)
+            row += " " * max(bool(row), start - len(row)) + word["text"]
+        rows.append(row)
+    return "\n".join(rows)
+
+
+def _page_blocks(page: Page, chars: list[dict], *, verify_headings: bool) -> list[Block]:
+    bounds = [table.bbox for table in page.find_tables()]
+    lines = _page_lines([char for char in chars if char["upright"]], bounds)
 
     destinations = []
     if verify_headings:
@@ -205,22 +247,24 @@ def _page_blocks(page: Page, layout: TextMap, *, verify_headings: bool) -> list[
                 destinations.append(tuple(annotation[key] for key in ("x0", "top", "x1", "bottom")))
     borderless = _borderless_rows(lines)
     blocks = []
-    start = end = None
+    table_run = []
     for index, line in enumerate(lines):
         if index in borderless or line["ruled"]:
-            if start is None:
-                start = line["row"]
-            end = line["row"]
+            table_run.append(line)
             continue
-        if start is not None:
-            text = "\n".join(row.rstrip() for row in rows[start:end + 1])
+        if table_run:
+            text = _layout_run(table_run, page.mediabox[0])
             blocks.append(Block(page.page_number, _table_layout(text, page.page_number), table=True))
-            start = end = None
+            table_run.clear()
         navigation = any(all(_inside(char, box) for char in line["chars"]) for box in destinations)
-        blocks.append(Block(page.page_number, " ".join(line["text"].split()), navigation=navigation))
-    if start is not None:
-        text = "\n".join(row.rstrip() for row in rows[start:end + 1])
+        blocks.append(Block(page.page_number, line["text"], navigation=navigation))
+    if table_run:
+        text = _layout_run(table_run, page.mediabox[0])
         blocks.append(Block(page.page_number, _table_layout(text, page.page_number), table=True))
+    # Keep rotated text in the evidence even where Poppler orders it differently.
+    rotated = WordExtractor().extract_words([char for char in chars if not char["upright"]])
+    if rotated:
+        blocks.append(Block(page.page_number, " ".join(word["text"] for word in rotated)))
     return blocks
 
 
@@ -348,23 +392,22 @@ def extract_pdf(
     sections_hint: list[SectionHint] | None = None,
 ) -> Extraction:
     blocks: list[Block] = []
-    original: list[str] = []
     missing_pages = []
     page_sections = []
     brands = brands or []
     with pdfplumber.open(BytesIO(pdf)) as document:
         for page in document.pages:
             number = page.page_number
-            # Use a finer horizontal grid so closely spaced columns
-            # keep their relative positions in the extractor's layout.
-            layout = page.get_textmap(layout=True, x_density=LAYOUT_X_DENSITY)
-            original.append(layout.as_string)
-            if not layout.as_string.strip() and (
-                any(char["text"].strip() for char in page.chars)
+            chars = [
+                {**char, "text": pdf_digits(char["text"])}
+                for char in page.chars if _inside(char, page.mediabox)
+            ]
+            page_blocks = _page_blocks(page, chars, verify_headings=bool(sections_hint))
+            if not page_blocks and (
+                any(char["text"].strip() for char in chars)
                 or any(page.objects.get(kind) for kind in ("image", "line", "rect", "curve", "figure"))
             ):
                 missing_pages.append(number)
-            page_blocks = _page_blocks(page, layout, verify_headings=bool(sections_hint))
             blocks.extend([Block(number, ""), *page_blocks])
             lines = [line for block in page_blocks for line in _block_lines(block, brands)]
             page_sections.append(SectionInput(
@@ -372,13 +415,14 @@ def extract_pdf(
                 text="\n".join(lines),
             ))
             page.close()
-    if not original:
+    if not page_sections:
         raise ValueError("no_pdf_pages")
     headings, misses = _match_headings(blocks, sections_hint or [])
     sections = _sections(blocks, brands, headings) if headings else page_sections
     return Extraction(
-        sections, "\n".join(original), len(original),
+        sections, len(page_sections),
         tables_marked=sum(block.table for block in blocks),
         contents_source="hint" if headings else "page", sections_hint_misses=misses,
-        source_pages=tuple(original), pages_without_text=tuple(missing_pages),
+        pages_without_text=tuple(missing_pages),
+        heading_pages=tuple((number, blocks[index].page) for index, (_, number, _) in headings.items()),
     )
