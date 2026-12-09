@@ -5,6 +5,7 @@ import fnmatch
 import hashlib
 import logging
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -354,6 +355,7 @@ def write_file_atomic(
     *,
     create_only: bool = False,
     append_line: bool = False,
+    append_unless: re.Pattern[bytes] | None = None,
 ) -> tuple[bool, int]:
     """Write content to a file atomically.
 
@@ -378,7 +380,8 @@ def write_file_atomic(
     boundary for exactly which writers this does and doesn't cover).
 
     create_only publishes with a no-replace link. append_line joins the
-    existing bytes and the new line under the same mutation lock.
+    existing bytes and the new line under the same mutation lock. An
+    append_unless match skips the append under that lock.
 
     Every call also emits exactly one mutation-ledger event once the final
     result (success/reject/conflict) is known -- see mutation_ledger.py.
@@ -415,6 +418,8 @@ def write_file_atomic(
                 raise FileExistsError(f"File already exists: {relative_path}")
             if append_line:
                 existing = current_bytes or b""
+                if append_unless is not None and append_unless.search(existing):
+                    return False, len(existing)
                 separator = b"\n" if existing and not existing.endswith(b"\n") else b""
                 encoded = existing + separator + encoded
                 if len(encoded) > limit:

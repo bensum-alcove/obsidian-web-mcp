@@ -18,6 +18,7 @@ SECTION_COMMENT = re.compile(
     r"(?: \| pages: (?P<first>[0-9]+)-(?P<last>[0-9]+))? -->"
 )
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+BRAND_MARKER = re.compile(r"<!-- brand-only: ([A-Z0-9]+) -->")
 _CHARACTERS = str.maketrans({
     "‘": "'", "’": "'", "‛": "'", "′": "'", "“": '"', "”": '"', "″": '"',
     "–": "-", "—": "-", "−": "-", "\xa0": " ", "√": "✓", "✔": "✓",
@@ -33,6 +34,7 @@ class SectionInput(TypedDict):
     title: str
     pages: tuple[int, int] | None
     level: NotRequired[int]
+    heading_brands: NotRequired[list[str]]
     text: str
 
 
@@ -51,6 +53,10 @@ def normalise(text: str) -> str:
 
 def section_hash(text: str) -> str:
     return "sha256:" + hashlib.sha256(normalise(text).encode("utf-8")).hexdigest()
+
+
+def brand_marker(code: str) -> str:
+    return f"<!-- brand-only: {code} -->"
 
 
 def split_frontmatter(markdown: str) -> tuple[int, list[str]]:
@@ -82,6 +88,7 @@ def parse_chapter(markdown: str) -> list[Section]:
     first_line, lines = split_frontmatter(markdown)
     sections: list[Section] = []
     starts: list[int] = []
+    boundaries: list[int] = []
     fence = ""
     for index, line in enumerate(lines[:-1]):
         fence = fence_at(line, fence)
@@ -95,12 +102,23 @@ def parse_chapter(markdown: str) -> list[Section]:
         sid, digest, first, last = comment.groups()
         if sid != f"{code}-{policy_id}-{number}":
             continue
+        boundary = index
+        codes = []
+        while boundary > (starts[-1] + 2 if starts else 0):
+            marker = BRAND_MARKER.fullmatch(lines[boundary - 1])
+            if not marker:
+                break
+            codes.append(marker[1])
+            boundary -= 1
+        boundaries.append(boundary)
         starts.append(index)
         sections.append(Section(
             sid=sid, number=number, title=title, level=len(level), hash=digest,
             pages=(int(first), int(last)) if first is not None else None, text="", start_line=index + first_line, end_line=0,
         ))
-    for section, start, end in zip(sections, starts, starts[1:] + [len(lines)]):
+        if codes:
+            sections[-1]["heading_brands"] = list(reversed(codes))
+    for section, start, end in zip(sections, starts, boundaries[1:] + [len(lines)]):
         section["text"] = "\n".join(lines[start + 2:end])
         section["end_line"] = end + first_line - 1
     return sections
@@ -138,6 +156,7 @@ def render_body(meta: dict, sections: list[SectionInput]) -> str:
         page_range = f" | pages: {pages[0]}-{pages[1]}" if pages else ""
         level = "#" * section.get("level", min(number.count(".") + 2, 6))
         lines.extend([
+            *map(brand_marker, section.get("heading_brands", [])),
             f"{level} {code} {policy_id} §{number} {title}",
             f"<!-- sid: {code}-{policy_id}-{number} | hash: {section_hash(text)}{page_range} -->",
             text,

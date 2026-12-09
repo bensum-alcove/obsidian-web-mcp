@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import groupby, pairwise
 import re
 
 import pdfplumber
@@ -9,7 +10,7 @@ from pdfplumber.page import Page
 from pdfplumber.table import Table
 from pdfplumber.utils import extract_text
 
-from .format import SectionInput, normalise
+from .format import FENCE, SectionInput, brand_marker, normalise
 
 DEFAULT_CLUTTER = frozenset({"Logout", "Contact Us", "Comment on this policy", "Rate this policy"})
 _NUMBERED = re.compile(r"^([0-9]+(?:\.[0-9]+)*)\s+(.+)$")
@@ -96,13 +97,51 @@ def render_table(grid: list[list[str]]) -> str:
     return f"\n{text}\n"
 
 
+def matching_brands(text: str, brands: list[tuple[re.Pattern, str]]) -> list[str]:
+    return list(dict.fromkeys(code for pattern, code in brands if pattern.search(text)))
+
+
 def brand_lines(text: str, brands: list[tuple[re.Pattern, str]]) -> list[str]:
     lines = []
     for line in text.split("\n"):
-        for code in dict.fromkeys(code for pattern, code in brands if pattern.search(line)):
-            lines.append(f"<!-- brand-only: {code} -->")
+        lines.extend(map(brand_marker, matching_brands(line, brands)))
         lines.append(line)
     return lines
+
+
+def _column_fragments(line: dict) -> list[tuple[float, str]]:
+    # A gap of at least two ems can separate cells. The text layer cannot
+    # locate empty cells reliably, so keep the layout for manual review.
+    chars = line["chars"]
+    splits = [
+        index for index, (left, right) in enumerate(pairwise(chars), start=1)
+        if right["x0"] - left["x1"] >= 2 * max(left["size"], right["size"])
+    ]
+    if not splits:
+        return []
+    # pdfplumber's line text has spaces between words that its character
+    # positions omit. Slice the original line so those spaces stay intact.
+    text = line["text"]
+    offsets = [match.start() for match in re.finditer(r"[^ ]", text)] + [len(text)]
+    return [(chars[start]["x0"], text[offsets[start]:offsets[end]].rstrip())
+            for start, end in pairwise([0, *splits, len(chars)])]
+
+
+def _column_layout(rows: list[list[tuple[float, str]]]) -> str:
+    origin = min(row[0][0] for row in rows)
+    # Fit each fragment before the next column starts, keeping spaces inside
+    # fragments intact and using the same horizontal scale for every row.
+    points_per_char = min(7.25, min(
+        (right - left) / (len(text) + 2)
+        for row in rows for (left, text), (right, _) in pairwise(row)
+    ))
+    lines = []
+    for row in rows:
+        line = ""
+        for x, text in row:
+            line = line.ljust(round((x - origin) / points_per_char)) + text
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
@@ -115,11 +154,20 @@ def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
     prose = page.filter(
         lambda obj: obj["object_type"] == "char" and not any(_inside(obj, t.bbox) for t in tables)
     )
-    positioned.extend(
-        ((line["top"], line["x0"]), Block(page.page_number, line["text"]))
-        for line in prose.extract_text_lines(return_chars=False)
-        if line["text"] not in clutter and not line["text"].startswith("Home View")
-    )
+    lines = ((line, _column_fragments(line)) for line in prose.extract_text_lines())
+    for ambiguous, group in groupby(lines, key=lambda item: bool(item[1])):
+        if ambiguous:
+            rows = list(group)
+            first = rows[0][0]
+            layout = _column_layout([fragments for _, fragments in rows])
+            positioned.append(((first["top"], first["x0"]),
+                               Block(page.page_number, unverified_table(layout), "unverified")))
+        else:
+            positioned.extend(
+                ((line["top"], line["x0"]), Block(page.page_number, line["text"]))
+                for line, _ in group
+                if line["text"] not in clutter and not line["text"].startswith("Home View")
+            )
     return [block for _, block in sorted(positioned, key=lambda pair: pair[0])]
 
 
@@ -158,6 +206,7 @@ def _sections(
     toc_start = next((i for i, block in enumerate(blocks)
                       if not block.table and _TOC_LABEL.fullmatch(block.text)), -1)
     toc_end, entries = _toc_entries(blocks, toc_start) if toc_start >= 0 else (-1, set())
+    closing_history = False
 
     def start_section(number: str, title: str, page: int) -> None:
         if sections:
@@ -176,13 +225,14 @@ def _sections(
             heading = True
         elif (not block.table and not toc_start < index < toc_end
               and "change-history" not in seen and _CHANGE_LABEL.fullmatch(block.text)):
+            closing_history = any(number[0].isdigit() for number in seen)
             start_section("change-history", block.text, first)
             heading = True
         else:
             match = _NUMBERED.fullmatch(block.text) if not block.table else None
             heading = bool(
                 match and match[1] not in seen and not toc_start < index < toc_end
-                and (not sections or sections[-1]["number"] != "change-history")
+                and not (closing_history and sections[-1]["number"] == "change-history")
                 and (not entries or index < toc_start
                      or (match[1], normalise(match[2])) in entries)
             )
@@ -194,8 +244,15 @@ def _sections(
             lines.append(f"<!-- p.{page} -->")
         pending_pages.clear()
         sections[-1]["pages"] = (sections[-1]["pages"][0], block.page)
-        if not heading:
-            lines.extend(brand_lines(block.text, brands))
+        if heading:
+            if codes := matching_brands(block.text, brands):
+                sections[-1]["heading_brands"] = codes
+        else:
+            text = block.text
+            if not block.table and (fence := FENCE.fullmatch(text)):
+                offset = fence.start(1)
+                text = text[:offset] + "\\" + text[offset:]
+            lines.extend(brand_lines(text, brands))
 
     if not sections:
         # A document can contain only the configured clutter.

@@ -16,7 +16,7 @@ from ..access_context import access_context
 from ..tools.write import vault_append
 from .extract import DEFAULT_CLUTTER, extract_pdf
 from .extract_html import extract_html
-from .format import parse_chapter, render_body, render_chapter
+from .format import parse_chapter, render_body, render_chapter, section_hash
 from .qa import numeric_qa
 from .source_store import read_staged, store_original
 from .writer import create_base_file, exact_vault_path, path_component
@@ -62,10 +62,12 @@ def _change_report(previous: str, new_markdown: str, meta: dict, lender: str) ->
     if any(previous_meta.get(field) != meta[field] for field in
            ("type", "layer", "lender_code", "policy_id")):
         raise ValueError("invalid_supersedes_chapter")
-    old = {section["sid"]: section["hash"] for section in parse_chapter(old_markdown)}
-    new = {section["sid"]: section["hash"] for section in parse_chapter(new_markdown)}
-    if not old:
+    old_sections = parse_chapter(old_markdown)
+    if (not old_sections or len(old_sections) != previous_meta.get("sections", len(old_sections))
+            or any(section_hash(section["text"]) != section["hash"] for section in old_sections)):
         raise ValueError("invalid_supersedes_chapter")
+    old = {section["sid"]: section["hash"] for section in old_sections}
+    new = {section["sid"]: section["hash"] for section in parse_chapter(new_markdown)}
     shared = new.keys() & old.keys()
     changed = [
         {"sid": sid, "old_hash": old[sid], "new_hash": new[sid]}
@@ -94,17 +96,63 @@ def _brand_patterns(manifest: str, lender_code: str) -> list[tuple[re.Pattern, s
         raise ValueError("invalid_manifest_brand_only_patterns") from exc
 
 
-def _existing_capture(chapter: str, digest: str) -> str | None:
+def _append_capture_log(
+    log: str, chapter: str, markdown: str, meta: dict, principal: str,
+    *, report: dict | None = None, recovering: bool = False,
+) -> str | None:
+    # The path is the write-once capture's identity. Check it under the same
+    # mutation lock as the append, even when optimistic concurrency is off.
+    entry = re.compile(rb"(?m)^[^|\r\n]+ \| [^|\r\n]+ \| capture \| "
+                       + re.escape(chapter.encode("utf-8")) + rb" \| ")
+    try:
+        if recovering and meta.get("supersedes"):
+            # An already logged capture can be retried after its predecessor
+            # has moved or changed. Recompute counts only to fill a missing entry.
+            try:
+                log_text, _ = vault.read_file(log)
+            except FileNotFoundError:
+                log_text = ""
+            if entry.search(log_text.encode("utf-8")):
+                return None
+            root = log.rsplit("/", 1)[0]
+            report = _change_report(meta["supersedes"], markdown, meta, f"{root}/{meta['lender']}")
+        now = datetime.now(_AEST)
+        actor = " ".join(meta["captured_by"].replace("|", " ").split())
+        line = f"{now:%Y-%m-%d %H:%M} AEST | {actor} | capture | {chapter} | {meta['status']}"
+        if report is not None:
+            line += (f" | changed: {len(report['changed'])}, added: {len(report['added'])}, "
+                     f"removed: {len(report['removed'])}, unchanged: {report['unchanged_count']}")
+        for _ in range(3):
+            result = json.loads(vault_append(
+                log, line + "\n", atomic_line=True, actor=principal, append_unless=entry,
+            ))
+            if not result.get("conflict"):
+                break
+        return result.get("error")
+    except (ValueError, OSError) as exc:
+        return str(exc)
+
+
+def _existing_capture(
+    chapter: str, digest: str, log: str, principal: str, *, dry_run: bool,
+) -> dict | None:
     path = exact_vault_path(chapter)
     if not path.exists():
         return None
     try:
         text, _ = vault.read_file(chapter)
-        if frontmatter.loads(text).get("source_sha256") == digest:
-            return "already_captured"
+        meta = frontmatter.loads(text).metadata
     except (OSError, UnicodeError, yaml.YAMLError):
-        pass
-    return "path_exists"
+        return {"error": "path_exists", "path": chapter}
+    if meta.get("source_sha256") != digest:
+        return {"error": "path_exists", "path": chapter}
+    if (not dry_run and meta.get("type") == "lender-policy" and meta.get("layer") == "base"
+            and meta.get("status") in ("current", "quarantined")
+            and isinstance(meta.get("captured_by"), str)):
+        problem = _append_capture_log(log, chapter, text, meta, principal, recovering=True)
+        if problem:
+            return {"error": f"log_append_failed: {problem}", "path": chapter}
+    return {"error": "already_captured", "path": chapter}
 
 
 def policy_capture(
@@ -189,11 +237,11 @@ def policy_capture(
 
         data = read_staged(source_path, source_sha256)
         chapter = f"{lender}/Base/Chapters/{lender_code}-{policy_id}-{slug}-{version_kind}-{version_date}.md"
-        if reason := _existing_capture(chapter, source_sha256):
-            return {"error": reason, "path": chapter}
-        source = f"{lender_code}/{source_sha256[7:]}.{source_kind}"
         log = f"{root}/_log.md"
         log_path = exact_vault_path(log)
+        if existing := _existing_capture(chapter, source_sha256, log, principal, dry_run=dry_run):
+            return existing
+        source = f"{lender_code}/{source_sha256[7:]}.{source_kind}"
         if log_path.exists() and not log_path.is_file():
             raise ValueError("capture_log_is_not_a_file")
 
@@ -290,21 +338,11 @@ def policy_capture(
         except (ValueError, OSError) as exc:
             reason = str(exc)
             if isinstance(exc, FileExistsError):
-                reason = _existing_capture(chapter, source_sha256) or "path_exists"
+                existing = _existing_capture(chapter, source_sha256, log, principal, dry_run=False)
+                reason = existing["error"] if existing else "path_exists"
             return {**result, "error": reason, "message": "Original retained in the source store."}
-        # An activity line must stay a single line even with a configured principal label.
-        log_actor = " ".join(captured_by.replace("|", " ").split())
-        line = f"{now:%Y-%m-%d %H:%M} AEST | {log_actor} | capture | {chapter} | {meta['status']}"
-        if report is not None:
-            line += (f" | changed: {len(report['changed'])}, added: {len(report['added'])}, "
-                     f"removed: {len(report['removed'])}, unchanged: {report['unchanged_count']}")
-        line += "\n"
-        for _ in range(3):
-            append_result = json.loads(vault_append(log, line, atomic_line=True, actor=principal))
-            if not append_result.get("conflict"):
-                break
         # An append failure is reported alongside the durable chapter path.
-        if problem := append_result.get("error"):
+        if problem := _append_capture_log(log, chapter, markdown, meta, principal, report=report):
             return {**result, "created": True, "error": f"log_append_failed: {problem}"}
         return {**result, "created": True}
     except (PSException, PdfminerException):

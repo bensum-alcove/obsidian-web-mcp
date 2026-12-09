@@ -7,7 +7,9 @@ from xml.etree.ElementTree import Element
 
 import html5lib
 
-from .extract import DEFAULT_CLUTTER, Extraction, brand_lines, render_table, unverified_table
+from .extract import (
+    DEFAULT_CLUTTER, Extraction, brand_lines, matching_brands, render_table, unverified_table,
+)
 from .format import SectionInput
 
 _HEADINGS = {f"h{level}": level for level in range(1, 7)}
@@ -93,14 +95,18 @@ def _table_grid(table: Element) -> tuple[list[list[str]], list[str]] | None:
     height = 0
     width = 0
     for group in table:
-        if not _visible(group) or group.tag not in {"thead", "tbody", "tfoot"}:
+        if group.tag not in {"thead", "tbody", "tfoot"}:
             continue
-        rows = [row for row in group if row.tag == "tr" and _visible(row)]
+        rows = [row for row in group if row.tag == "tr"]
+        # Hidden rows can change the meaning of row spans. Keep their visible
+        # neighbours in an unverified block when the rows cannot be mapped.
+        if not _visible(group) or any(not _visible(row) for row in rows):
+            return None
         for offset, row in enumerate(rows):
             y = height + offset
             x = 0
             for cell in row:
-                if cell.tag not in {"td", "th"} or not _visible(cell):
+                if cell.tag not in {"td", "th"}:
                     continue
                 while (y, x) in cells:
                     x += 1
@@ -192,6 +198,8 @@ def extract_html(
                         suffix += 1
                 numbers.add(number)
                 start(number, _escape_markup(title), level)
+                if codes := matching_brands(text, brands or []):
+                    sections[-1]["heading_brands"] = codes
                 continue
             text = _escape_line(text)
 

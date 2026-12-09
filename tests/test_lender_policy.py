@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 import tempfile
 import re
+from threading import Barrier
 from time import perf_counter
 
 import frontmatter
@@ -708,3 +709,135 @@ def test_supersedes_refuses_a_path_outside_chapters_and_archive(policy_vault):
     (vault_dir / "other.md").write_bytes(original)
     result = capture_html(data, supersedes="other.md", amendment_date="2026-08-27", dry_run=True)
     assert result["error"] == "invalid_supersedes_chapter"
+
+
+def test_borderless_pdf_preserves_ambiguous_column_layout(policy_vault):
+    def matrix(column):
+        return pdf("".join(text_at(*item) for item in [
+            ("1 Eligibility", 40, 750),
+            ("Product", 40, 710), ("Standard", 205, 710), ("Investor", 405, 710),
+            ("Guarantor required", 40, 688), ("Yes", column, 688),
+            ("Valuation", 40, 666), ("Desk", 205, 666), ("Full", 405, 666),
+        ]))
+
+    for column, product in ((205, "Standard"), (405, "Investor")):
+        result = capture_pdf(matrix(column), dry_run=True)
+        assert result["status"] == "quarantined"
+        assert result["extraction"]["tables_unverified"] == 1
+        section, = chapter_format.parse_chapter(result["markdown"])
+        header = next(line for line in section["text"].splitlines() if "Investor" in line)
+        row = next(line for line in section["text"].splitlines() if "Guarantor required" in line)
+        assert row.index("Yes") == header.index(product)
+
+
+def test_html_hidden_table_cells_keep_their_column_spans(policy_vault):
+    doc = (
+        b"<h2>1 Eligibility</h2><table>"
+        b"<tr><th aria-hidden='true' colspan='2'>Standard 123</th><th>Investor</th></tr>"
+        b"<tr><td>Guarantor required</td><td hidden colspan='2'>No 456</td></tr></table>"
+    )
+    result = capture_html(doc, dry_run=True)
+    assert result["status"] == "current"
+    assert result["extraction"]["numeric_check"] == "passed"
+    assert "|  |  | Investor |" in result["markdown"]
+    assert "| Guarantor required |  |  |" in result["markdown"]
+    assert "Standard 123" not in result["markdown"]
+    assert "No 456" not in result["markdown"]
+
+
+def test_pdf_leading_change_history_preserves_later_citations(policy_vault):
+    doc = pdf(["Change history", "Amended wording."],
+              ["1 Eligibility", "Customers must qualify.", "2 Exceptions", "None allowed."])
+    result = capture_pdf(doc, dry_run=True)
+    assert result["status"] == "current"
+    history, eligibility, exceptions = chapter_format.parse_chapter(result["markdown"])
+    assert (history["number"], history["pages"]) == ("change-history", (1, 1))
+    assert (eligibility["sid"], eligibility["pages"]) == ("WBC-03.16-1", (2, 2))
+    assert (exceptions["sid"], exceptions["pages"]) == ("WBC-03.16-2", (2, 2))
+
+
+@pytest.mark.parametrize("kind", ["pdf", "html"])
+def test_brand_heading_keeps_marker_heading_and_sid_adjacent(policy_vault, kind):
+    _, _, lender = policy_vault
+    (lender / "_manifest.md").write_text(
+        "---\nbrand_only_patterns:\n  - pattern: '^2 WBC Brand Only$'\n    brand: WBC\n---\n"
+    )
+    if kind == "pdf":
+        result = capture_pdf(pdf(["1 Eligibility", "General rules.", "2 WBC Brand Only",
+                                  "Loan restrictions apply."]), dry_run=True)
+    else:
+        result = capture_html(b"<h2>1 Eligibility</h2><p>General rules.</p>"
+                              b"<h2>2 WBC Brand Only</h2><p>Loan restrictions apply.</p>", dry_run=True)
+    markdown = result["markdown"]
+    assert result["status"] == "current"
+    assert "<!-- brand-only: WBC -->\n## WBC 03.16 §2 WBC Brand Only\n<!-- sid:" in markdown
+    first, second = chapter_format.parse_chapter(markdown)
+    assert first["text"].endswith("General rules.")
+    assert second["heading_brands"] == ["WBC"]
+    assert all(chapter_format.section_hash(s["text"]) == s["hash"] for s in (first, second))
+    assert chapter_format.render_chapter(frontmatter.loads(markdown).metadata, [first, second]) == markdown
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~~text"])
+def test_literal_pdf_fence_preserves_hashes_and_change_report(policy_vault, fence):
+    old = capture_pdf(pdf(["1 Scope", fence, "2 Exceptions", "None allowed."]), policy_id="CREDIT")
+    assert old["created"]
+    original = (config.VAULT_PATH / old["path"]).read_text()
+    first, second = chapter_format.parse_chapter(original)
+    assert first["text"].endswith("\\" + fence)
+    assert all(chapter_format.section_hash(s["text"]) == s["hash"] for s in (first, second))
+    updated = capture_pdf(
+        pdf(["1 Scope", fence, "2 Exceptions", "2 exceptions allowed."]),
+        policy_id="CREDIT", amendment_date="2026-08-27", supersedes=old["path"], dry_run=True,
+    )
+    assert updated["change_report"]["changed"] == [{
+        "sid": "WBC-CREDIT-2", "old_hash": second["hash"],
+        "new_hash": chapter_format.section_hash("2 exceptions allowed."),
+    }]
+    assert updated["change_report"]["unchanged_count"] == 1
+    assert updated["extraction"]["numeric_check"] == "passed"
+
+
+def test_capture_recovers_missing_log_entry_once_on_concurrent_retry(policy_vault, monkeypatch):
+    vault_dir, root, _ = policy_vault
+    old = capture_html(b"<h2>1 Scope</h2><p>Old terms.</p>")
+    doc = b"<h2>1 Scope</h2><p>New terms.</p>"
+    update = {"amendment_date": "2026-08-27", "supersedes": old["path"]}
+    limit = len(capture_html(doc, dry_run=True, **update)["markdown"].encode()) + 256
+    monkeypatch.setattr(config, "MAX_CONTENT_SIZE", limit)
+    monkeypatch.setenv("VAULT_OPTIMISTIC_CONCURRENCY_MODE", "off")
+    log = root / "_log.md"
+    history = log.read_text()
+    log.write_text(history + "x" * limit)
+    first = capture_html(doc, **update)
+    assert first["created"] and first["error"].startswith("log_append_failed:")
+    chapter = vault_dir / first["path"]
+    stored = config.LENDER_POLICY_STORE / first["source_path"]
+    inodes = chapter.stat().st_ino, stored.stat().st_ino
+    log.write_text(history)
+    assert capture_html(doc, dry_run=True, **update)["error"] == "already_captured"
+    assert log.read_text() == history
+
+    append = capture.vault_append
+    ready_to_append = Barrier(4, timeout=10)
+
+    def simultaneous_append(*args, **kwargs):
+        ready_to_append.wait()
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(capture, "vault_append", simultaneous_append)
+
+    def retry(_):
+        marker = access_context.set(AccessContext("retry-test", "writer", "test"))
+        try:
+            return capture_html(doc, amendment_date=update["amendment_date"], signed_as="Retry Bot")
+        finally:
+            access_context.reset(marker)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        retries = list(pool.map(retry, range(4)))
+    assert all(result["error"] == "already_captured" for result in retries)
+    entry, = log.read_text().removeprefix(history).splitlines()
+    assert f" | Policy Test Bot (policy-test) | capture | {first['path']} | current | " in entry
+    assert entry.endswith("changed: 1, added: 0, removed: 0, unchanged: 0")
+    assert (chapter.stat().st_ino, stored.stat().st_ino) == inodes
