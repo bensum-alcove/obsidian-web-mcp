@@ -185,10 +185,11 @@ def policy_capture(
 ) -> dict:
     """Capture verbatim policy text and QA results from a staged lender original.
 
-    For PDFs, sections_hint supplies ordered {number, title} headings as printed
-    in the document. A PDF contents page takes precedence. A missing contents
-    source quarantines with no_contents_source. Missing or out-of-order hinted
-    headings or disagreement with the contents page cause sections_hint_mismatch.
+    For PDFs, pass ordered {number, title} entries in sections_hint from the
+    document's own contents or headings. Use an empty number for an unnumbered
+    heading. Without this list the chapter is
+    quarantined with no_contents_source and held back from advice. Hinted
+    headings must match the body in order or cause sections_hint_mismatch.
     """
     try:
         root = config.LENDER_POLICY_ROOT

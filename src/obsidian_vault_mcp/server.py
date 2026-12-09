@@ -459,10 +459,10 @@ def vault_append(
         "Capture a staged lender PDF or HTML page as a write-once policy chapter. "
         "Pass its staging path, SHA-256, kind, retrieval timestamp and retriever. "
         "Use date_basis=retrieved with no amendment date for undated sources. "
-        "For PDFs, sections_hint is an ordered list of {number, title} headings as printed. "
-        "The PDF contents page takes precedence. With neither source the chapter quarantines "
-        "with no_contents_source. Missing or out-of-order headings or a disagreement with "
-        "the PDF contents page quarantine with sections_hint_mismatch. "
+        "For PDFs, pass ordered {number, title} entries in sections_hint from the document’s own contents or headings. "
+        "Use an empty number for an unnumbered heading. "
+        "Without this list the chapter is held back from advice with no_contents_source. "
+        "Hinted headings must match the body in order or the chapter quarantines with sections_hint_mismatch. "
         "Pass supersedes for a section change report, or dry_run to preview without writes."
     ),
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
