@@ -119,6 +119,17 @@ def update_frontmatter_field(
 
     metadata = _normalise_dates(deepcopy(document.metadata))
     metadata[field] = normalised_value
+    return _render_frontmatter(document, metadata)
+
+
+def update_frontmatter_fields(document: FrontmatterDocument, fields: dict) -> str:
+    """Update several fields while retaining the existing body and unrelated field values."""
+    metadata = deepcopy(document.metadata)
+    metadata.update({name: _normalise_dates(deepcopy(value)) for name, value in fields.items()})
+    return _render_frontmatter(document, metadata)
+
+
+def _render_frontmatter(document: FrontmatterDocument, metadata: CommentedMap) -> str:
     stream = StringIO()
     _yaml().dump(metadata, stream)
     dumped = stream.getvalue()

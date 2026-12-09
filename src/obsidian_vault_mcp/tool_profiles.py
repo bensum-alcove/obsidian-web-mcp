@@ -37,7 +37,7 @@ TOOL_CLASSES = {
     ToolClass.WRITE: frozenset({
         "vault_write", "vault_append", "vault_patch_section", "vault_str_replace",
         "vault_batch_write", "vault_batch_str_replace", "vault_batch_frontmatter_update",
-        "policy_capture",
+        "policy_capture", "policy_base_update_meta", "policy_annotation_write",
     }),
     ToolClass.DESTRUCTIVE: frozenset({"vault_move", "vault_delete", "vault_batch_delete"}),
     ToolClass.BO_AUTHORING: frozenset({
@@ -53,7 +53,7 @@ PROFILES = {
         "vault_answer_context", "vault_query", "vault_read", "vault_read_section",
         "vault_batch_read", "vault_search", "vault_list", "vault_entity",
         "vault_client_context", "vault_write", "vault_append", "vault_patch_section",
-        "vault_str_replace",
+        "vault_str_replace", "policy_annotation_write",
     }),
 }
 

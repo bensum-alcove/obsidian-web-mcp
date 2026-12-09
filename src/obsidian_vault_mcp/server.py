@@ -148,6 +148,7 @@ def tool_gate(*, name: str, description: str, annotations: dict):
 # --- Register all tools ---
 
 from .lender_policy.capture import policy_capture as _policy_capture
+from .lender_policy import edits as _policy_edits
 from .lender_policy.extract import SectionHint
 from .lender_policy.legacy import policy_legacy_diff as _policy_legacy_diff
 from .tools.read import vault_read as _vault_read, vault_batch_read as _vault_batch_read, vault_read_section as _vault_read_section
@@ -512,6 +513,42 @@ def policy_capture(
         except Exception:
             pass
     return json.dumps(result, ensure_ascii=False)
+
+
+def _policy_edit_result(result: dict) -> str:
+    if result.get("created") or result.get("updated"):
+        try:
+            _schedule_reindex(result["path"])
+            _schedule_reindex(f"{config.LENDER_POLICY_ROOT}/_log.md")
+        except Exception:
+            logger.warning("Lender policy file committed but index refresh could not be scheduled")
+    return json.dumps(result, ensure_ascii=False)
+
+
+@tool_gate(
+    name="policy_base_update_meta",
+    description="Update permitted metadata on an existing Base chapter or notice. Requires the current revision and an edit reason.",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def policy_base_update_meta(path: str, updates: dict, signed_as: str, reason: str, expected_revision: str) -> str:
+    return _policy_edit_result(_policy_edits.call(
+        _policy_edits.META_TOOL, path, signed_as, updates=updates, reason=reason, expected_revision=expected_revision,
+    ))
+
+
+@tool_gate(
+    name="policy_annotation_write",
+    description=(
+        "Alcove Policy Bot only. Other agents must not call this tool unless Ben has said so for that task. "
+        "Write a validated Alcove note anchored to a Base section. Use expected_revision='absent' for a new note "
+        "or the current revision and a new History entry for an update."
+    ),
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def policy_annotation_write(path: str, content: str, signed_as: str, expected_revision: str) -> str:
+    return _policy_edit_result(_policy_edits.call(
+        _policy_edits.ANNOTATION_TOOL, path, signed_as, content=content, expected_revision=expected_revision,
+    ))
 
 
 @tool_gate(

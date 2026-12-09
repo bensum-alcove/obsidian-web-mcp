@@ -22,6 +22,8 @@ from obsidian_vault_mcp.access_control import (
 KNOWN_MUTATION_TOOLS = {
     "vault_write",
     "policy_capture",
+    "policy_base_update_meta",
+    "policy_annotation_write",
     "vault_batch_frontmatter_update",
     "vault_move",
     "vault_delete",

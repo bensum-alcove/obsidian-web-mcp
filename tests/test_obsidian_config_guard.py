@@ -73,7 +73,7 @@ GUARD_TESTED_TOOLS = {
     "vault_write", "vault_batch_write", "vault_batch_frontmatter_update", "vault_patch_section",
     "vault_append", "vault_str_replace", "vault_batch_str_replace", "vault_move", "vault_delete",
     "vault_batch_delete", "bo_create_build", "bo_create_chain", "bo_author_feature",
-    "bo_activate_existing_spec", "policy_capture",
+    "bo_activate_existing_spec", "policy_capture", "policy_base_update_meta", "policy_annotation_write",
 }
 BO_AUTHORING_TOOLS = {"bo_create_build", "bo_create_chain", "bo_author_feature", "bo_activate_existing_spec"}
 
@@ -172,6 +172,7 @@ def test_registry_cross_check_no_write_capable_tool_escapes_the_guard():
     }
     assert registered_mutations == GUARD_TESTED_TOOLS
     tested_via_calls = {name.split(":")[0] for name in _calls("x")} | BO_AUTHORING_TOOLS
+    tested_via_calls.update({"policy_base_update_meta", "policy_annotation_write"})
     assert registered_mutations <= tested_via_calls
 
 
@@ -184,3 +185,20 @@ def test_registry_cross_check_no_write_capable_tool_escapes_the_guard():
 )
 def test_touches_obsidian_config(path, expected):
     assert vault.touches_obsidian_config(path) is expected
+
+
+
+def test_narrow_policy_tools_refuse_obsidian_aliases(vault_dir, monkeypatch):
+    from obsidian_vault_mcp import server
+    from obsidian_vault_mcp.access_context import AccessContext, access_context
+
+    monkeypatch.setattr(config, "VAULT_TOOL_REFUSAL_LOG", str(vault_dir.parent / "refusals.jsonl"))
+    token = access_context.set(AccessContext("fixture", "full", "fixture"))
+    try:
+        for path in VARIANTS:
+            result = server.policy_base_update_meta(path, {"status": "current"}, "Fixture", "Fixture", "absent")
+            assert "config-folder guard" in json.loads(result)["error"]
+            result = server.policy_annotation_write(path, "fixture", "Fixture", "absent")
+            assert "config-folder guard" in json.loads(result)["error"]
+    finally:
+        access_context.reset(token)

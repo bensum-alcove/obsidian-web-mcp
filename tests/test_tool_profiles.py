@@ -20,11 +20,11 @@ READ_ONLY = frozenset("""
 """.split())
 WRITER = READ_ONLY | frozenset("""
     vault_write vault_append vault_patch_section vault_str_replace vault_batch_write
-    vault_batch_str_replace vault_batch_frontmatter_update policy_capture
+    vault_batch_str_replace vault_batch_frontmatter_update policy_capture policy_base_update_meta policy_annotation_write
 """.split())
 CORE = frozenset("""
     vault_answer_context vault_query vault_read vault_read_section vault_batch_read vault_search
-    vault_list vault_entity vault_client_context vault_write vault_append vault_patch_section vault_str_replace
+    vault_list vault_entity vault_client_context vault_write vault_append vault_patch_section vault_str_replace policy_annotation_write
 """.split())
 BO_READS = frozenset("bo_validate_build_graph bo_authoring_context bo_authoring_job".split())
 FULL = WRITER | BO_READS | frozenset("""
@@ -64,8 +64,8 @@ with TestClient(server.build_app(), base_url="http://localhost:8420") as client:
     response.raise_for_status()
     payload = response.json()
     tools = payload["result"]["tools"]
-    additions = {"policy_capture", "policy_legacy_diff"}
-    assert len(tools) == 34
+    additions = {"policy_capture", "policy_legacy_diff", "policy_base_update_meta", "policy_annotation_write"}
+    assert len(tools) == 36
     assert {item["name"] for item in tools if item["name"] in additions} == additions
     payload["result"]["tools"] = [item for item in tools if item["name"] not in additions]
     legacy_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
