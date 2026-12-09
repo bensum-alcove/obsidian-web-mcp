@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from io import BytesIO
-from itertools import groupby, pairwise
+from itertools import pairwise
 import re
 
 import pdfplumber
@@ -109,39 +109,124 @@ def brand_lines(text: str, brands: list[tuple[re.Pattern, str]]) -> list[str]:
     return lines
 
 
-def _column_fragments(line: dict) -> list[tuple[float, str]]:
-    # A gap of at least two ems can separate cells. The text layer cannot
-    # locate empty cells reliably, so keep the layout for manual review.
+@dataclass(frozen=True)
+class Fragment:
+    left: float
+    right: float
+    size: float
+    text: str
+
+
+def _column_fragments(line: dict) -> list[Fragment]:
     chars = line["chars"]
+    # Normal word spaces are smaller than half an em. These splits are only
+    # candidates: nearby rows must corroborate the columns before rebuilding.
     splits = [
         index for index, (left, right) in enumerate(pairwise(chars), start=1)
-        if right["x0"] - left["x1"] >= 2 * max(left["size"], right["size"])
+        if right["x0"] - left["x1"] >= 0.5 * max(left["size"], right["size"])
     ]
     if not splits:
-        return []
-    # pdfplumber's line text has spaces between words that its character
-    # positions omit. Slice the original line so those spaces stay intact.
+        return [Fragment(line["x0"], max(c["x1"] for c in chars),
+                         max(c["size"] for c in chars), line["text"])]
+    # The line's text map adds spaces without backing glyphs. Keep those
+    # spaces within a fragment, including the lender's multiword cell text.
     text = line["text"]
     offsets = [match.start() for match in re.finditer(r"[^ ]", text)] + [len(text)]
-    return [(chars[start]["x0"], text[offsets[start]:offsets[end]].rstrip())
-            for start, end in pairwise([0, *splits, len(chars)])]
+    fragments = []
+    for start, end in pairwise([0, *splits, len(chars)]):
+        part = chars[start:end]
+        fragments.append(Fragment(part[0]["x0"], max(c["x1"] for c in part),
+                                  max(c["size"] for c in part), text[offsets[start]:offsets[end]].rstrip()))
+    return fragments
 
 
-def _column_layout(rows: list[list[tuple[float, str]]]) -> str:
-    origin = min(row[0][0] for row in rows)
-    # Fit each fragment before the next column starts, keeping spaces inside
-    # fragments intact and using the same horizontal scale for every row.
+def _column_layout(rows: list[list[Fragment]]) -> str:
+    origin = min(row[0].left for row in rows)
+    # Use a common horizontal scale and visible padding. Collapsing whitespace
+    # for the section hash must preserve both the offsets and the empty cells.
     points_per_char = min(7.25, min(
-        (right - left) / (len(text) + 2)
-        for row in rows for (left, text), (right, _) in pairwise(row)
+        ((right.left - left.left) / (len(left.text) + 2)
+         for row in rows for left, right in pairwise(row)), default=7.25
     ))
     lines = []
     for row in rows:
         line = ""
-        for x, text in row:
-            line = line.ljust(round((x - origin) / points_per_char)) + text
+        for cell in row:
+            offset = round((cell.left - origin) / points_per_char)
+            line = line.ljust(offset, "·") + cell.text
         lines.append(line)
     return "\n".join(lines)
+
+
+def _borderless_grid(rows: list[list[Fragment]]) -> list[list[str]] | None:
+    headers = rows[0]
+    if len(rows) < 2 or any(not cell.text.strip() for cell in headers):
+        return None
+    if any(len(row) != len(headers) for row in rows):
+        return None
+    for row in rows:
+        for i, (cell, header) in enumerate(zip(row, headers, strict=True)):
+            if abs(cell.left - header.left) > 1:
+                return None
+            if i + 1 < len(headers):
+                boundary = headers[i + 1].left
+                if boundary - header.left < 2 * max(header.size, cell.size) or cell.right > boundary:
+                    return None
+    return [[cell.text.replace("|", r"\|").translate(_TICKS) for cell in row] for row in rows]
+
+
+def _prose_boundary(text: str, fragments: list[Fragment]) -> bool:
+    return bool(
+        _CHANGE_LABEL.fullmatch(text) or _TOC_LABEL.fullmatch(text)
+        or (_NUMBERED.fullmatch(text) and (len(fragments) == 1 or _LEADERS.search(text)))
+    )
+
+
+def _continues_borderless_table(row: list[Fragment], headers: list[Fragment]) -> bool:
+    left = headers[0]
+    # Retain displaced values as evidence even when they do not align closely
+    # enough to count as cells of the grid.
+    return (row[0].left >= left.left + left.size
+            or (len(row) > 1 and abs(row[0].left - left.left) <= 1))
+
+
+def _borderless_blocks(page: Page, lines: list[dict]) -> list[tuple[tuple[float, float], Block]]:
+    fragments = [_column_fragments(line) for line in lines]
+    positioned = []
+    index = 0
+    while index < len(lines):
+        first = lines[index]
+        headers = fragments[index]
+        boundary = _prose_boundary(first["text"], headers)
+        end = index + 1
+        if len(headers) > 1 and not boundary:
+            row_gap = 3 * max(cell.size for cell in headers)
+            for j in range(end, len(lines)):
+                row = fragments[j]
+                if lines[j]["top"] - lines[j - 1]["top"] > row_gap:
+                    break
+                if abs(row[0].left - headers[0].left) <= 1 and _prose_boundary(lines[j]["text"], row):
+                    break
+                if not _continues_borderless_table(row, headers):
+                    # A first-column-only row between other table rows still
+                    # belongs to the table. A prose paragraph can end it.
+                    if (j + 1 == len(lines) or row[-1].right > headers[1].left
+                        or not _continues_borderless_table(fragments[j + 1], headers)):
+                        break
+                end = j + 1
+
+        wide_gap = any(right.left - left.right >= 2 * max(left.size, right.size)
+                       for left, right in pairwise(headers))
+        if end > index + 1 or (wide_gap and not boundary):
+            rows = fragments[index:end]
+            grid = _borderless_grid(rows)
+            block = (Block(page.page_number, render_table(grid), "rebuilt") if grid is not None
+                     else Block(page.page_number, unverified_table(_column_layout(rows)), "unverified"))
+        else:
+            block = Block(page.page_number, first["text"])
+        positioned.append(((first["top"], first["x0"]), block))
+        index = end
+    return positioned
 
 
 def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
@@ -154,20 +239,9 @@ def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
     prose = page.filter(
         lambda obj: obj["object_type"] == "char" and not any(_inside(obj, t.bbox) for t in tables)
     )
-    lines = ((line, _column_fragments(line)) for line in prose.extract_text_lines())
-    for ambiguous, group in groupby(lines, key=lambda item: bool(item[1])):
-        if ambiguous:
-            rows = list(group)
-            first = rows[0][0]
-            layout = _column_layout([fragments for _, fragments in rows])
-            positioned.append(((first["top"], first["x0"]),
-                               Block(page.page_number, unverified_table(layout), "unverified")))
-        else:
-            positioned.extend(
-                ((line["top"], line["x0"]), Block(page.page_number, line["text"]))
-                for line, _ in group
-                if line["text"] not in clutter and not line["text"].startswith("Home View")
-            )
+    lines = [line for line in prose.extract_text_lines()
+             if line["text"] not in clutter and not line["text"].startswith("Home View")]
+    positioned.extend(_borderless_blocks(page, lines))
     return [block for _, block in sorted(positioned, key=lambda pair: pair[0])]
 
 
