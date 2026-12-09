@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+from typing import Literal
 import traceback
 from contextlib import asynccontextmanager
 
@@ -453,7 +454,12 @@ def vault_append(
 
 @tool_gate(
     name="policy_capture",
-    description="Capture a lender PDF as a write-once policy chapter with numeric and table QA.",
+    description=(
+        "Capture a staged lender PDF or HTML page as a write-once policy chapter. "
+        "Pass its staging path, SHA-256, kind, retrieval timestamp and retriever. "
+        "Use date_basis=retrieved with no amendment date for undated sources. "
+        "Pass supersedes for a section change report, or dry_run to preview without writes."
+    ),
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def policy_capture(
@@ -461,9 +467,8 @@ def policy_capture(
     lender_code: str,
     policy_id: str,
     title: str,
-    amendment_date: str | None,
-    published_date: str,
-    effective_from: str,
+    published_date: str | None,
+    effective_from: str | None,
     brands: list[str],
     channel: str,
     doc_class: str,
@@ -473,9 +478,15 @@ def policy_capture(
     source_file: str,
     topics: list[str],
     signed_as: str,
+    source_path: str,
+    source_sha256: str,
+    source_kind: Literal["pdf", "html"],
+    retrieved_at: str,
+    retrieved_by: str,
+    amendment_date: str | None = None,
+    date_basis: Literal["lender", "retrieved"] = "lender",
+    supersedes: str | None = None,
     replaces_capture: str | None = None,
-    pdf_base64: str | None = None,
-    pdf_vault_path: str | None = None,
     dry_run: bool = False,
 ) -> str:
     result = _policy_capture(
@@ -484,7 +495,9 @@ def policy_capture(
         brands=brands, channel=channel, doc_class=doc_class, source_system=source_system,
         source_url=source_url, source_entry_id=source_entry_id, source_file=source_file,
         topics=topics, signed_as=signed_as, replaces_capture=replaces_capture,
-        pdf_base64=pdf_base64, pdf_vault_path=pdf_vault_path, dry_run=dry_run,
+        source_path=source_path, source_sha256=source_sha256, source_kind=source_kind,
+        retrieved_at=retrieved_at, retrieved_by=retrieved_by, date_basis=date_basis,
+        supersedes=supersedes, dry_run=dry_run,
     )
     if result.get("created"):
         try:
@@ -497,7 +510,10 @@ def policy_capture(
 
 @tool_gate(
     name="policy_legacy_diff",
-    description="Compare legacy and canonical policy text and report unmatched line spans.",
+    description=(
+        "Compare a legacy chapter at legacy_path with a canonical PDF or HTML capture "
+        "at capture_path and report unmatched line spans."
+    ),
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def policy_legacy_diff(legacy_path: str, capture_path: str) -> str:

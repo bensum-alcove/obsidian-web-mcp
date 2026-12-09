@@ -55,7 +55,9 @@ MAX_CONTENT_SIZE = 1_000_000  # 1MB max write size
 
 # Lender policy capture only. The PDF limit applies to decoded source bytes.
 LENDER_POLICY_ROOT = os.environ.get("LENDER_POLICY_ROOT", "BS 2nd Brain/Alcove/Lender Policy")
-LENDER_POLICY_MAX_PDF_BYTES = int(os.environ.get("LENDER_POLICY_MAX_PDF_BYTES", "25000000"))
+LENDER_POLICY_STAGING = Path(os.environ.get("LENDER_POLICY_STAGING", "/home/ben_sum/lender-policy-staging"))
+LENDER_POLICY_STORE = Path(os.environ.get("LENDER_POLICY_STORE", "/home/ben_sum/lender-policy-store"))
+LENDER_POLICY_SOURCE_MAX_MB = int(os.environ.get("LENDER_POLICY_SOURCE_MAX_MB", "50"))
 LENDER_POLICY_CLUTTER_LINES = os.environ.get("LENDER_POLICY_CLUTTER_LINES")
 MAX_BATCH_SIZE = 20           # Max files per batch operation
 MAX_SEARCH_RESULTS = 50       # Max results per search

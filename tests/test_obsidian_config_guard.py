@@ -36,7 +36,9 @@ def _capture_into_root(path):
             amendment_date="2026-12-01", published_date="2026-12-01", effective_from="2026-12-01",
             brands=["Fixture"], channel="broker", doc_class="credit-policy", source_system="Fixture",
             source_url="https://example.invalid/", source_entry_id="1", source_file="fixture.pdf",
-            topics=[], signed_as="Fixture",
+            topics=[], signed_as="Fixture", source_path="fixture.pdf",
+            source_sha256="sha256:" + "0" * 64, source_kind="pdf",
+            retrieved_at="2026-12-01T00:00:00+10:00", retrieved_by="Fixture",
         ))
 
 

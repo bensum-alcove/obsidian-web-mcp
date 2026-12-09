@@ -1,8 +1,13 @@
 """Proof for policy capture using locally synthesized PDF text and geometry."""
 
-import base64
+import ast
 from concurrent.futures import ThreadPoolExecutor
 import json
+import inspect
+import os
+from pathlib import Path
+import stat
+import tempfile
 import re
 from time import perf_counter
 
@@ -11,7 +16,7 @@ import pytest
 
 from obsidian_vault_mcp import config, mutation_ledger, server, vault
 from obsidian_vault_mcp.access_context import AccessContext, access_context
-from obsidian_vault_mcp.lender_policy import capture, extract, format as chapter_format
+from obsidian_vault_mcp.lender_policy import capture, extract, format as chapter_format, source_store
 from obsidian_vault_mcp.lender_policy.legacy import policy_legacy_diff
 from obsidian_vault_mcp.lender_policy.qa import numeric_qa
 
@@ -98,14 +103,19 @@ def table_pdf(*, incomplete=False):
 
 
 @pytest.fixture
-def policy_vault(vault_dir, monkeypatch):
+def policy_vault(vault_dir, tmp_path, monkeypatch):
     root = vault_dir / "_scratch/canary/lpc-test/Lender Policy"
     lender = root / "Westpac"
     lender.mkdir(parents=True)
     monkeypatch.setattr(config, "LENDER_POLICY_ROOT", root.relative_to(vault_dir).as_posix())
     monkeypatch.setattr(config, "LENDER_POLICY_CLUTTER_LINES", None)
+    for setting, name in (("LENDER_POLICY_STAGING", "staging"), ("LENDER_POLICY_STORE", "store")):
+        directory = tmp_path / name
+        directory.mkdir()
+        monkeypatch.setattr(config, setting, directory)
+    (vault_dir / ".obsidian/config.json").unlink()
     monkeypatch.setenv("VAULT_MUTATION_LEDGER_MODE", "on")
-    monkeypatch.delenv("VAULT_MUTATION_LEDGER_DIR", raising=False)
+    monkeypatch.setenv("VAULT_MUTATION_LEDGER_DIR", str(tmp_path / "ledger"))
     monkeypatch.setattr(server, "_schedule_reindex", lambda path: None)
     identity = access_context.set(AccessContext("policy-test", "writer", "test"))
     try:
@@ -114,17 +124,29 @@ def policy_vault(vault_dir, monkeypatch):
         access_context.reset(identity)
 
 
-def capture_pdf(source, **changes):
+def capture_source(source, *, kind, **changes):
+    with tempfile.NamedTemporaryFile(dir=config.LENDER_POLICY_STAGING, suffix=f".{kind}", delete=False) as staged:
+        staged.write(source)
     data = {
         "lender_folder": "Westpac", "lender_code": "WBC", "policy_id": "03.16",
         "title": "Policy Fixture", "amendment_date": "2026-08-26", "published_date": "2026-08-16",
         "effective_from": "2026-08-26", "brands": ["Westpac"], "channel": "broker",
         "doc_class": "credit-policy", "source_system": "Fixture", "source_url": "https://example.invalid/",
-        "source_entry_id": "100001", "source_file": "fixture.pdf", "topics": ["lvr-lmi"],
-        "signed_as": "Policy Test Bot", "pdf_base64": base64.b64encode(source).decode("ascii"),
+        "source_entry_id": "100001", "source_file": f"fixture.{kind}", "topics": ["lvr-lmi"],
+        "signed_as": "Policy Test Bot", "source_path": Path(staged.name).name,
+        "source_sha256": vault.compute_revision(source), "source_kind": kind,
+        "retrieved_at": "2026-08-26T15:30:00-04:00", "retrieved_by": "Fixture Retriever",
     }
     data.update(changes)
     return json.loads(server.policy_capture(**data))
+
+
+def capture_pdf(source, **changes):
+    return capture_source(source, kind="pdf", **changes)
+
+
+def capture_html(source, **changes):
+    return capture_source(source, kind="html", **changes)
 
 
 def test_public_registration():
@@ -231,7 +253,7 @@ def test_brand_only_patterns(policy_vault):
 def test_determinism_dry_run_and_dates(policy_vault, monkeypatch):
     from datetime import datetime
 
-    class NextDay:
+    class NextDay(datetime):
         days = iter([10, 11])
 
         @classmethod
@@ -249,10 +271,11 @@ def test_determinism_dry_run_and_dates(policy_vault, monkeypatch):
         assert re.search(rf'^{field}: "[0-9-]+"$', first, re.MULTILINE)
     meta = frontmatter.loads(first).metadata
     assert meta["captured_by"] == "Policy Test Bot (policy-test)"
-    assert meta["extractor_version"] == "lpc-1"
+    assert meta["extractor_version"] == "lpc-2"
     assert not list(lender.iterdir())
     assert not (root / "_log.md").exists()
-    assert not (vault_dir / ".mutation-ledger").exists()
+    assert not list(config.LENDER_POLICY_STORE.iterdir())
+    assert not (vault_dir.parent / "ledger").exists()
 
 
 def test_refuses_existing_chapter_and_avoids_orphan_on_known_duplicate(policy_vault, monkeypatch):
@@ -265,7 +288,7 @@ def test_refuses_existing_chapter_and_avoids_orphan_on_known_duplicate(policy_va
     assert capture_pdf(original)["error"] == "already_captured"
     assert capture_pdf(pdf(["1 Rules", "Other terms apply."]))["error"] == "path_exists"
     assert chapter.read_bytes() == original_markdown
-    assert len(list((lender / "Base/_Sources").iterdir())) == 1
+    assert len(list((config.LENDER_POLICY_STORE / "WBC").glob("*.pdf"))) == 1
     assert len((root / "_log.md").read_text().splitlines()) == 1
 
 
@@ -284,7 +307,6 @@ def test_refuses_existing_chapter_and_avoids_orphan_on_known_duplicate(policy_va
         {"source_file": "%2E%2E%2Fother.pdf"},
         {"source_file": ".ObSiDiAn.pdf"},
         {"policy_id": "../../01"},
-        {"pdf_vault_path": "%2e%2e/file.pdf", "pdf_base64": None},
     ],
 )
 def test_refuses_path_spellings(policy_vault, changes):
@@ -317,10 +339,8 @@ def test_pdf_and_date_refusals(policy_vault, monkeypatch):
     assert "invalid_date" in capture_pdf(pdf(["1 Rules"]), effective_from="2026-02-31")["error"]
     assert capture_pdf(pdf(["1 Rules"]), lender_folder="Absent")["error"] == "lender_folder_missing"
     synthetic = pdf(["1 Rules"])
-    (vault_dir / "oversize.pdf").write_bytes(synthetic)
-    monkeypatch.setattr(config, "LENDER_POLICY_MAX_PDF_BYTES", len(synthetic) - 1)
-    assert capture_pdf(synthetic)["error"] == "pdf_over_size_cap"
-    assert capture_pdf(synthetic, pdf_base64=None, pdf_vault_path="oversize.pdf")["error"] == "pdf_over_size_cap"
+    monkeypatch.setattr(config, "LENDER_POLICY_SOURCE_MAX_MB", 1)
+    assert capture_pdf(synthetic + b" " * (1024 * 1024))["error"] == "source_over_cap"
     assert not list(lender.iterdir())
     assert not (root / "_log.md").exists()
     monkeypatch.setattr(config, "LENDER_POLICY_ROOT", "Missing root")
@@ -352,26 +372,42 @@ def test_dropped_number_quarantines(policy_vault, monkeypatch):
     assert "$1250: PDF 1, capture 0" in result["extraction"]["qa_notes"]
 
 
-def test_pdf_stored_once_and_both_writes_ledgered(policy_vault, monkeypatch):
+def test_pdf_stored_once_and_markdown_writes_ledgered(policy_vault, monkeypatch):
     vault_dir, root, lender = policy_vault
     events, reindexed = [], []
     monkeypatch.setattr(mutation_ledger, "record", events.append)
     monkeypatch.setattr(server, "_schedule_reindex", reindexed.append)
     source = pdf(["1 Rules", "Limit is 80%."])
-    (vault_dir / "input.pdf").write_bytes(source)
     (root / "_log.md").write_text("Existing activity")
-    first = capture_pdf(source, pdf_base64=None, pdf_vault_path="input.pdf")
-    second = capture_pdf(source, policy_id="02")
-    assert first["created"] and second["created"]
+    first = capture_pdf(source)
+    assert first["created"]
+    source_path = config.LENDER_POLICY_STORE / first["source_path"]
+    sidecar = source_path.with_suffix(".source.json")
+    stored_original = source_path.stat()
+    stored_sidecar = sidecar.stat()
+    second = capture_pdf(source, policy_id="02", retrieved_by="Second Retriever")
+    assert second["created"]
     assert first["source_path"] == second["source_path"]
-    source_path = vault_dir / first["source_path"]
-    assert source_path.parent == lender / "Base/_Sources"
-    assert source_path.name == vault.compute_revision(source)[7:19] + "-fixture.pdf"
+    assert source_path.parent == config.LENDER_POLICY_STORE / "WBC"
+    assert source_path.name == vault.compute_revision(source)[7:] + ".pdf"
     assert source_path.read_bytes() == source
+    assert source_path.stat().st_ino == stored_original.st_ino
+    assert source_path.stat().st_mtime_ns == stored_original.st_mtime_ns
+    assert sidecar.stat().st_ino == stored_sidecar.st_ino
+    assert sidecar.stat().st_mtime_ns == stored_sidecar.st_mtime_ns
+    assert stat.S_IMODE(source_path.stat().st_mode) == stat.S_IMODE(sidecar.stat().st_mode) == 0o444
+    assert json.loads(sidecar.read_text()) == {
+        "sha256": vault.compute_revision(source), "lender_code": "WBC", "source_kind": "pdf",
+        "source_system": "Fixture", "source_url": "https://example.invalid/", "source_entry_id": "100001",
+        "source_file": "fixture.pdf", "bytes": len(source), "retrieved_at": "2026-08-26T15:30:00-04:00",
+        "retrieved_by": "Fixture Retriever", "lender_date": "2026-08-26", "date_basis": "lender",
+        "first_chapter": first["path"],
+    }
+    assert all(path.suffix == ".md" for path in vault_dir.rglob("*") if path.is_file())
     successes = [(event.tool, event.path) for event in events if event.result == "success"]
     log_path = f"{config.LENDER_POLICY_ROOT}/_log.md"
     assert successes == [
-        ("policy_capture", first["source_path"]), ("policy_capture", first["path"]),
+        ("policy_capture", first["path"]),
         ("vault_append", log_path), ("policy_capture", second["path"]), ("vault_append", log_path),
     ]
     assert len(events) == len(successes)
@@ -395,6 +431,8 @@ def test_atomic_create_does_not_overwrite_a_late_file(policy_vault, monkeypatch)
     monkeypatch.setattr(vault.os, "link", competing_create)
     result = capture_pdf(pdf(["1 Rules"]))
     assert result["error"] == "path_exists"
+    assert result["message"] == "Original retained in the source store."
+    assert (config.LENDER_POLICY_STORE / result["source_path"]).is_file()
     target = next((lender / "Base/Chapters").glob("*.md"))
     assert target.read_text() == "won the race"
     assert not list(target.parent.glob("*.tmp"))
@@ -417,11 +455,15 @@ def test_concurrent_capture_log_does_not_lose_lines(policy_vault):
     assert len((root / "_log.md").read_text().splitlines()) == 4
 
 
-def test_binary_write_branch_is_confined(policy_vault):
+def test_binary_vault_writes_and_payload_arguments_are_unavailable(policy_vault):
     _, _, lender = policy_vault
     source = pdf(["1 Rules"])
-    for relative in ("other.pdf", f"{config.LENDER_POLICY_ROOT}/Westpac/Base/_Sources/wrong.md"):
-        with pytest.raises(ValueError, match="Binary writes"):
+    schema = server.mcp._tool_manager._tools["policy_capture"].parameters
+    inputs = schema["properties"]
+    assert {"source_sha256", "source_path", "source_kind", "retrieved_at", "retrieved_by"} <= set(schema["required"])
+    assert not {"pdf_base64", "pdf_vault_path"} & inputs.keys()
+    for relative in ("other.pdf", f"{config.LENDER_POLICY_ROOT}/Westpac/Base/_Sources/old.pdf"):
+        with pytest.raises(ValueError, match="Vault writes require text"):
             vault.write_file_atomic(relative, source, tool="policy_capture", create_only=True)
     assert not (lender / "Base").exists()
 
@@ -459,3 +501,210 @@ def test_40_page_capture_time(policy_vault, record_property):
     assert len(chapter_format.parse_chapter(result["markdown"])) == 40
     record_property("synthetic_40_page_capture_seconds", round(elapsed, 4))
     print(f"40-page synthetic capture: {elapsed:.4f}s")
+
+
+@pytest.mark.parametrize("variant,expected", [
+    ("../outside.html", "source_outside_staging"),
+    ("$outside", "source_outside_staging"),
+    ("$wrong_case_root", "source_outside_staging"),
+    ("link.html", "source_outside_staging"),
+    ("%2e%2E%2Foutside.html", "source_outside_staging"),
+    ("%252e%252e/outside.html", "source_outside_staging"),
+    ("FIXTURE.HTML", "source_not_regular_file"),
+    ("directory", "source_not_regular_file"),
+    ("fifo", "source_not_regular_file"),
+])
+def test_staging_rejects_path_variants(policy_vault, tmp_path, variant, expected):
+    data = b"<h1>Limits</h1><p>One rule.</p>"
+    outside = tmp_path / "outside.html"
+    outside.write_bytes(data)
+    staging = config.LENDER_POLICY_STAGING
+    (staging / "fixture.html").write_bytes(data)
+    (staging / "link.html").symlink_to(outside)
+    (staging / "directory").mkdir()
+    os.mkfifo(staging / "fifo")
+    path = {
+        "$outside": str(outside),
+        "$wrong_case_root": str(staging.with_name("STAGING") / "fixture.html"),
+    }.get(variant, variant)
+    assert capture_html(data, source_path=path)["error"] == expected
+    assert not list(config.LENDER_POLICY_STORE.iterdir())
+
+
+def test_staging_accepts_absolute_and_inbound_symlink(policy_vault):
+    data = b"<h1>Limits</h1><p>One rule.</p>"
+    staged = config.LENDER_POLICY_STAGING / "source.html"
+    staged.write_bytes(data)
+    alias = staged.with_name("alias.html")
+    alias.symlink_to(staged)
+    first = capture_html(data, source_path=str(staged), dry_run=True)
+    second = capture_html(data, source_path=alias.name, dry_run=True)
+    assert first["status"] == "current"
+    assert first == second
+
+
+def test_staging_checks_hash_before_writes(policy_vault):
+    data = b"<h1>Limits</h1><p>One rule.</p>"
+    _, root, lender = policy_vault
+    result = capture_html(data, source_sha256="sha256:" + "a" * 64)
+    assert result["error"] == "source_hash_mismatch"
+    assert not list(config.LENDER_POLICY_STORE.iterdir())
+    assert not list(lender.iterdir())
+    assert not (root / "_log.md").exists()
+
+
+def test_store_refuses_existing_wrong_hash_without_overwriting(policy_vault):
+    data = b"<h1>Limits</h1><p>One rule.</p>"
+    target = config.LENDER_POLICY_STORE / "WBC" / (vault.compute_revision(data)[7:] + ".html")
+    target.parent.mkdir()
+    target.write_bytes(b"different bytes")
+    target.chmod(0o444)
+    assert capture_html(data)["error"] == "source_store_collision"
+    assert target.read_bytes() == b"different bytes"
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_store_publication_has_no_delete_or_replacement_path():
+    module = ast.parse(inspect.getsource(source_store))
+    direct_calls = {node.func.attr for node in ast.walk(module)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+    assert direct_calls.isdisjoint({"unlink", "remove", "replace", "rmtree", "rename", "write_bytes", "write_text"})
+    rename_call = next(node for node in ast.walk(module)
+                       if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "rename")
+    assert isinstance(rename_call.args[-1], ast.Name) and rename_call.args[-1].id == "_RENAME_NOREPLACE"
+    assert source_store._RENAME_NOREPLACE == 1
+
+
+def test_html_structure_and_visible_text(policy_vault, monkeypatch):
+    monkeypatch.setattr(config, "LENDER_POLICY_CLUTTER_LINES", "Rate this policy\nPortal menu")
+    source = """<html><head><title>Invisible 100</title></head><body>
+    <header>Header 101</header><nav>Navigation 102</nav><footer>Footer 103</footer>
+    <script>let x = 104;</script><style>p { z-index: 105; }</style>
+    <p hidden>Hidden 106</p><p aria-hidden='TRUE'>Hidden 107</p>
+    <p style='color:red; DISPLAY: /* css */ none !important'>Hidden 108</p>
+    <p>Portal menu</p><p>Rate this policy</p>
+    <h1>1 Eligibility</h1><p>Limit is <b>80</b>%.</p>
+    <h4>1.2 Other rules</h4><p>Policy appllies.</p>
+    <table><caption>Evidence for 2026</caption>
+    <tr><th colspan="2">12 months</th></tr><tr><td>Bridge</td><td>✔</td></tr></table>
+    </body></html>""".encode("utf-8")
+    result = capture_html(source, dry_run=True)
+    assert result["status"] == "current", result
+    assert result["extraction"]["tables_rebuilt"] == 1
+    md = result["markdown"]
+    sections = chapter_format.parse_chapter(md)
+    assert [(entry["number"], entry["level"], entry["pages"]) for entry in sections] == [
+        ("1", 2, None), ("1.2", 3, None),
+    ]
+    assert "| 12 months | 12 months |" in md
+    assert "| Bridge | ✓ |" in md
+    for line in ("Limit is 80%.", "Policy appllies.", "Evidence for 2026"):
+        assert line in md
+    for hidden in ("Invisible", "Header 10", "Navigation", "Footer 10", "Hidden", "Portal menu", "Rate this policy"):
+        assert hidden not in md
+    assert " | pages:" not in md and "<!-- p." not in md
+    assert frontmatter.loads(md)["source_pages"] is None
+
+
+def test_html_unmappable_table_falls_back_to_verbatim_text(policy_vault):
+    source = b"<h1>Rates</h1><table><tr><th>A</th><th>B</th></tr><tr><td>80%</td></tr></table>"
+    result = capture_html(source, dry_run=True)
+    assert result["status"] == "quarantined"
+    assert result["extraction"]["tables_unverified"] == 1
+    assert result["extraction"]["numeric_check"] == "passed"
+    assert "<!-- table-unverified:" in result["markdown"]
+    assert "80%" in result["markdown"]
+
+
+def test_unnumbered_html_sections_and_determinism(policy_vault, monkeypatch):
+    from datetime import datetime
+
+    class NextDay(datetime):
+        days = iter([10, 11])
+
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 12, next(cls.days), tzinfo=tz)
+
+    monkeypatch.setattr(capture, "datetime", NextDay)
+    source = b"<h1>Rates and terms</h1><p>80%.</p><h3>Special Cases</h3><p>Loan 7.</p><h3>Special Cases</h3>"
+    first = capture_html(source, dry_run=True)["markdown"]
+    second = capture_html(source, dry_run=True)["markdown"]
+    assert first.replace('captured_date: "2026-12-10"', 'captured_date: "2026-12-11"') == second
+    sections = chapter_format.parse_chapter(first)
+    assert [(section["number"], section["level"]) for section in sections] == [
+        ("rates-and-terms", 2), ("special-cases", 3), ("special-cases-2", 3),
+    ]
+    meta = frontmatter.loads(first).metadata
+    assert chapter_format.render_chapter(meta, sections) == first
+    assert all(section["hash"] == chapter_format.section_hash(section["text"]) for section in sections)
+
+
+def test_html_visible_number_dropped_by_clutter_quarantines(policy_vault, monkeypatch):
+    monkeypatch.setattr(config, "LENDER_POLICY_CLUTTER_LINES", "Limit is 88%.")
+    result = capture_html(b"<h1>Rules</h1><p>Limit is 88%.</p>", dry_run=True)
+    assert result["status"] == "quarantined"
+    assert result["extraction"]["numeric_check"] == "failed"
+    assert "88%: HTML 1, capture 0" in result["extraction"]["qa_notes"]
+
+
+def test_retrieved_date_filename_and_sidecar(policy_vault):
+    vault_dir, _, _ = policy_vault
+    original = b"<h1>Eligibility</h1><p>One rule.</p>"
+    result = capture_html(original, date_basis="retrieved", amendment_date=None,
+                          published_date=None, effective_from=None)
+    assert result["created"], result
+    chapter = vault_dir / result["path"]
+    assert chapter.name == "WBC-03.16-Policy-Fixture-retrieved-2026-08-27.md"
+    meta = frontmatter.loads(chapter.read_text()).metadata
+    assert meta["amendment_date"] is None
+    assert meta["version_label"] == "retrieved 2026-08-27"
+    assert meta["date_basis"] == "retrieved"
+    assert meta["source_kind"] == "html"
+    assert meta["source_store"] == result["source_path"]
+    stored = config.LENDER_POLICY_STORE / meta["source_store"]
+    assert stored.read_bytes() == original
+    assert json.loads(stored.with_suffix(".source.json").read_text())["lender_date"] is None
+    assert capture_html(original, date_basis="retrieved")["error"] == "amendment_date_must_be_null"
+    assert capture_html(original, amendment_date=None)["error"] == "amendment_date_required"
+    assert capture_html(original, retrieved_at="2026-08-26T10:00:00")["error"].startswith("invalid_retrieved_at")
+
+
+def test_changes_by_section_hash_in_dry_run_and_capture(policy_vault):
+    vault_dir, root, _ = policy_vault
+    old = b"<h2>1 Changed</h2><p>Limit 80%.</p><h2>2 Kept</h2><p>Same.</p><h2>3 Removed</h2><p>Obsolete.</p>"
+    new = b"<h2>1 Changed</h2><p>Limit 90%.</p><h2>2 Kept</h2><p>Same.</p><h2>4 New</h2><p>Added.</p>"
+    first = capture_html(old)
+    previous = vault_dir / first["path"]
+    before = previous.read_bytes()
+    before_log = (root / "_log.md").read_bytes()
+    store_files = set(config.LENDER_POLICY_STORE.rglob("*"))
+    update = {"amendment_date": "2026-08-27", "supersedes": first["path"]}
+    estimated = capture_html(new, dry_run=True, **update)
+    expected = {
+        "changed": [{"sid": "WBC-03.16-1", "old_hash": chapter_format.section_hash("Limit 80%."),
+                     "new_hash": chapter_format.section_hash("Limit 90%.")}],
+        "added": ["WBC-03.16-4"], "removed": ["WBC-03.16-3"], "unchanged_count": 1,
+    }
+    assert estimated["change_report"] == expected
+    assert not (vault_dir / estimated["path"]).exists()
+    assert (root / "_log.md").read_bytes() == before_log
+    assert set(config.LENDER_POLICY_STORE.rglob("*")) == store_files
+    second = capture_html(new, **update)
+    assert second["created"] and second["change_report"] == expected
+    assert previous.read_bytes() == before
+    assert first["source_path"] != second["source_path"]
+    assert (config.LENDER_POLICY_STORE / first["source_path"]).read_bytes() == old
+    assert (config.LENDER_POLICY_STORE / second["source_path"]).read_bytes() == new
+    assert frontmatter.loads((vault_dir / second["path"]).read_text())["supersedes"] == first["path"]
+    assert (root / "_log.md").read_text().splitlines()[-1].endswith("changed: 1, added: 1, removed: 1, unchanged: 1")
+
+
+def test_supersedes_refuses_a_path_outside_chapters_and_archive(policy_vault):
+    vault_dir, _, _ = policy_vault
+    data = b"<h1>Rules</h1><p>Limit 80%.</p>"
+    first = capture_html(data)
+    original = (vault_dir / first["path"]).read_bytes()
+    (vault_dir / "other.md").write_bytes(original)
+    result = capture_html(data, supersedes="other.md", amendment_date="2026-08-27", dry_run=True)
+    assert result["error"] == "invalid_supersedes_chapter"

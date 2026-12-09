@@ -33,10 +33,11 @@ class Block:
 @dataclass(frozen=True)
 class Extraction:
     sections: list[SectionInput]
-    pdf_text: str
-    pages: int
+    source_text: str
+    pages: int | None
     tables_rebuilt: int
     tables_unverified: int
+    repeated_cells: tuple[str, ...] = ()
 
 
 def _inside(char: dict, bounds: tuple) -> bool:
@@ -76,20 +77,32 @@ def _table_grid(table: Table, chars: list[dict]) -> list[list[str]] | None:
 def _table_block(page: Page, table: Table, chars: list[dict]) -> Block:
     grid = _table_grid(table, chars)
     if grid is None:
-        text = extract_text(chars, layout=True).strip("\n")
-        fence = "`" * max(3, 1 + max((len(m[0]) for m in re.finditer(r"`+", text)), default=0))
-        return Block(
-            page.page_number,
-            f"\n<!-- table-unverified: cells do not form a complete, unambiguous grid -->\n"
-            f"{fence}text\n{text}\n{fence}\n",
-            "unverified",
-        )
+        return Block(page.page_number, unverified_table(extract_text(chars, layout=True)), "unverified")
+    return Block(page.page_number, render_table(grid), "rebuilt")
 
+
+def unverified_table(text: str) -> str:
+    text = text.strip("\n")
+    fence = "`" * max(3, 1 + max((len(m[0]) for m in re.finditer(r"`+", text)), default=0))
+    return (f"\n<!-- table-unverified: cells do not form a complete, unambiguous grid -->\n"
+            f"{fence}text\n{text}\n{fence}\n")
+
+
+def render_table(grid: list[list[str]]) -> str:
     def row(values: list[str]) -> str:
         return "| " + " | ".join(values) + " |"
 
     text = "\n".join([row(grid[0]), row(["---"] * len(grid[0])), *(row(v) for v in grid[1:])])
-    return Block(page.page_number, f"\n{text}\n", "rebuilt")
+    return f"\n{text}\n"
+
+
+def brand_lines(text: str, brands: list[tuple[re.Pattern, str]]) -> list[str]:
+    lines = []
+    for line in text.split("\n"):
+        for code in dict.fromkeys(code for pattern, code in brands if pattern.search(line)):
+            lines.append(f"<!-- brand-only: {code} -->")
+        lines.append(line)
+    return lines
 
 
 def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
@@ -182,10 +195,7 @@ def _sections(
         pending_pages.clear()
         sections[-1]["pages"] = (sections[-1]["pages"][0], block.page)
         if not heading:
-            for line in block.text.split("\n"):
-                for code in dict.fromkeys(code for pattern, code in brands if pattern.search(line)):
-                    lines.append(f"<!-- brand-only: {code} -->")
-                lines.append(line)
+            lines.extend(brand_lines(block.text, brands))
 
     if not sections:
         # A document can contain only the configured clutter.

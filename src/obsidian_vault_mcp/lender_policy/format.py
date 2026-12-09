@@ -3,19 +3,19 @@
 import hashlib
 import re
 import unicodedata
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 import yaml
 
 COMMENTS = re.compile(r"<!--.*?-->", re.DOTALL)
-NUMBER = r"(?:[0-9]+(?:\.[0-9]+)*|preamble|toc|change-history)"
+NUMBER = r"(?:[0-9]+(?:\.[0-9]+)*|[^\W\d_][^\W_]*(?:-[^\W_]+)*)"
 HEADING = re.compile(
     rf"(?P<level>#{{2,6}}) (?P<code>[A-Z0-9]+) (?P<policy_id>[\w.-]+) "
     rf"§(?P<number>{NUMBER}) (?P<title>.+)"
 )
 SECTION_COMMENT = re.compile(
-    r"<!-- sid: (?P<sid>\S+) \| hash: (?P<hash>sha256:[a-f0-9]{64}) "
-    r"\| pages: (?P<first>[0-9]+)-(?P<last>[0-9]+) -->"
+    r"<!-- sid: (?P<sid>\S+) \| hash: (?P<hash>sha256:[a-f0-9]{64})"
+    r"(?: \| pages: (?P<first>[0-9]+)-(?P<last>[0-9]+))? -->"
 )
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _CHARACTERS = str.maketrans({
@@ -31,13 +31,13 @@ _DATE_FIELDS = {
 class SectionInput(TypedDict):
     number: str
     title: str
-    pages: tuple[int, int]
+    pages: tuple[int, int] | None
+    level: NotRequired[int]
     text: str
 
 
 class Section(SectionInput):
     sid: str
-    level: int
     hash: str
     start_line: int
     end_line: int
@@ -98,7 +98,7 @@ def parse_chapter(markdown: str) -> list[Section]:
         starts.append(index)
         sections.append(Section(
             sid=sid, number=number, title=title, level=len(level), hash=digest,
-            pages=(int(first), int(last)), text="", start_line=index + first_line, end_line=0,
+            pages=(int(first), int(last)) if first is not None else None, text="", start_line=index + first_line, end_line=0,
         ))
     for section, start, end in zip(sections, starts, starts[1:] + [len(lines)]):
         section["text"] = "\n".join(lines[start + 2:end])
@@ -134,11 +134,12 @@ def render_body(meta: dict, sections: list[SectionInput]) -> str:
     ]
     for section in sections:
         number, title, text = section["number"], section["title"], section["text"]
-        first, last = section["pages"]
-        level = "#" * min(number.count(".") + 2, 6)
+        pages = section["pages"]
+        page_range = f" | pages: {pages[0]}-{pages[1]}" if pages else ""
+        level = "#" * section.get("level", min(number.count(".") + 2, 6))
         lines.extend([
             f"{level} {code} {policy_id} §{number} {title}",
-            f"<!-- sid: {code}-{policy_id}-{number} | hash: {section_hash(text)} | pages: {first}-{last} -->",
+            f"<!-- sid: {code}-{policy_id}-{number} | hash: {section_hash(text)}{page_range} -->",
             text,
         ])
     return "\n".join(lines) + "\n"

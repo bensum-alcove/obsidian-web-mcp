@@ -1,9 +1,7 @@
 """Confine policy captures to write-once Base files in the lender policy root."""
 
-import os
 from pathlib import Path
 import re
-import stat
 import unicodedata
 
 from .. import config, vault
@@ -43,13 +41,12 @@ def exact_vault_path(relative_path: str) -> Path:
     return path
 
 
-def create_base_file(relative_path: str, content: str | bytes, *, actor: str) -> None:
-    """Use the vault writer for either allowed class of Base capture artifact."""
+def create_base_file(relative_path: str, content: str, *, actor: str) -> None:
+    """Use the vault writer for new Base chapters."""
     path = exact_vault_path(relative_path)
     root = exact_vault_path(config.LENDER_POLICY_ROOT)
     parts = path.relative_to(root).parts if path.is_relative_to(root) else ()
-    folder, suffix = ("_Sources", ".pdf") if isinstance(content, bytes) else ("Chapters", ".md")
-    if len(parts) != 4 or parts[1:3] != ("Base", folder) or path.suffix != suffix:
+    if len(parts) != 4 or parts[1:3] != ("Base", "Chapters") or path.suffix != ".md":
         raise ValueError("invalid_base_path")
     if not root.is_dir() or not (root / parts[0]).is_dir():
         raise ValueError("lender_folder_missing")
@@ -57,19 +54,3 @@ def create_base_file(relative_path: str, content: str | bytes, *, actor: str) ->
         relative_path, content, tool="policy_capture", expected_revision=vault.REVISION_ABSENT,
         actor=actor, create_only=True,
     )
-
-
-def read_pdf(path: Path) -> bytes:
-    cap = config.LENDER_POLICY_MAX_PDF_BYTES
-    if not path.is_file():
-        raise ValueError("pdf_not_found")
-    with path.open("rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("pdf_not_found")
-        if info.st_size > cap:
-            raise ValueError("pdf_over_size_cap")
-        data = stream.read(cap + 1)
-    if len(data) > cap:
-        raise ValueError("pdf_over_size_cap")
-    return data

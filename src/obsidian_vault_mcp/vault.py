@@ -345,7 +345,7 @@ def read_file(relative_path: str) -> tuple[str, dict]:
 
 def write_file_atomic(
     relative_path: str,
-    content: str | bytes,
+    content: str,
     create_dirs: bool = True,
     tool: str = "",
     expected_revision: str | None = None,
@@ -377,9 +377,8 @@ def write_file_atomic(
     that raced past the first check (see vault_lock.py's documented trust
     boundary for exactly which writers this does and doesn't cover).
 
-    create_only publishes with a no-replace link. The binary branch is limited
-    to new lender policy source PDFs. append_line joins the existing bytes
-    and the new line under the same mutation lock.
+    create_only publishes with a no-replace link. append_line joins the
+    existing bytes and the new line under the same mutation lock.
 
     Every call also emits exactly one mutation-ledger event once the final
     result (success/reject/conflict) is known -- see mutation_ledger.py.
@@ -387,9 +386,10 @@ def write_file_atomic(
     event when a caller has them; no current caller supplies them, so they
     are None in practice today.
     """
-    binary = isinstance(content, bytes)
-    encoded = content if binary else content.encode("utf-8")
-    new_text = "" if binary else content
+    if not isinstance(content, str):
+        raise ValueError("Vault writes require text")
+    encoded = content.encode("utf-8")
+    new_text = content
     old_hash_for_ledger: str | None = None
     intended_operation = "update"  # refined below once file existence is known; never the invalid "write"
     try:
@@ -398,14 +398,6 @@ def write_file_atomic(
         if (create_only or append_line) and relative_path != canonical_path:
             raise ValueError("Capture writes require a canonical vault path")
         limit = config.MAX_CONTENT_SIZE
-        if binary:
-            root = resolve_vault_path(config.LENDER_POLICY_ROOT)
-            parts = path.relative_to(root).parts if path.is_relative_to(root) else ()
-            if (tool != "policy_capture" or not create_only or append_line
-                    or relative_path != canonical_path or len(parts) != 4
-                    or parts[1:3] != ("Base", "_Sources") or path.suffix != ".pdf"):
-                raise ValueError("Binary writes require a new lender policy source PDF")
-            limit = config.LENDER_POLICY_MAX_PDF_BYTES
         if len(encoded) > limit:
             raise ValueError(f"Content size {len(encoded)} bytes exceeds limit of {limit} bytes")
 

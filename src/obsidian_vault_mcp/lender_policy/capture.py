@@ -1,11 +1,10 @@
-"""Validate, extract and publish a canonical chapter and its source PDF."""
+"""Validate, extract and publish a canonical chapter and its staged original."""
 
-import base64
-import binascii
 from datetime import date, datetime, timedelta, timezone
 import json
 import re
 import unicodedata
+from typing import Literal
 
 import frontmatter
 from pdfminer.psexceptions import PSException
@@ -16,9 +15,11 @@ from .. import config, vault
 from ..access_context import access_context
 from ..tools.write import vault_append
 from .extract import DEFAULT_CLUTTER, extract_pdf
-from .format import render_body, render_chapter
+from .extract_html import extract_html
+from .format import parse_chapter, render_body, render_chapter
 from .qa import numeric_qa
-from .writer import create_base_file, exact_vault_path, path_component, read_pdf
+from .source_store import read_staged, store_original
+from .writer import create_base_file, exact_vault_path, path_component
 
 _AEST = timezone(timedelta(hours=10), "AEST")
 _CODE = re.compile(r"[A-Z0-9]+")
@@ -36,25 +37,46 @@ def _date(value: str, field: str) -> str:
     return value
 
 
-def _pdf_bytes(pdf_base64: str | None, pdf_vault_path: str | None) -> bytes:
-    if (pdf_base64 is None) == (pdf_vault_path is None):
-        raise ValueError("provide exactly one of pdf_base64 or pdf_vault_path")
-    if pdf_vault_path is not None:
-        path = exact_vault_path(pdf_vault_path)
-        if path.suffix != ".pdf":
-            raise ValueError("pdf_vault_path must end in .pdf")
-        return read_pdf(path)
-
-    cap = config.LENDER_POLICY_MAX_PDF_BYTES
-    if len(pdf_base64) > 4 * ((cap + 2) // 3):
-        raise ValueError("pdf_over_size_cap")
+def _retrieval_time(value: str) -> datetime:
     try:
-        pdf = base64.b64decode(pdf_base64, validate=True)
-    except (binascii.Error, ValueError):
-        raise ValueError("invalid_pdf_base64") from None
-    if len(pdf) > cap:
-        raise ValueError("pdf_over_size_cap")
-    return pdf
+        timestamp = datetime.fromisoformat(value)
+        if timestamp.utcoffset() is not None:
+            return timestamp
+    except ValueError:
+        pass
+    raise ValueError("invalid_retrieved_at: ISO 8601 timestamp with offset required")
+
+
+def _change_report(previous: str, new_markdown: str, meta: dict, lender: str) -> dict:
+    path = exact_vault_path(previous)
+    allowed = {exact_vault_path(f"{lender}/Base/{folder}") for folder in ("Chapters", "_Archive")}
+    if path.parent not in allowed or path.suffix != ".md":
+        raise ValueError("invalid_supersedes_chapter")
+    if not path.is_file():
+        raise ValueError("supersedes_chapter_missing")
+    old_markdown, _ = vault.read_file(previous)
+    try:
+        previous_meta = frontmatter.loads(old_markdown)
+    except yaml.YAMLError:
+        raise ValueError("invalid_supersedes_chapter") from None
+    if any(previous_meta.get(field) != meta[field] for field in
+           ("type", "layer", "lender_code", "policy_id")):
+        raise ValueError("invalid_supersedes_chapter")
+    old = {section["sid"]: section["hash"] for section in parse_chapter(old_markdown)}
+    new = {section["sid"]: section["hash"] for section in parse_chapter(new_markdown)}
+    if not old:
+        raise ValueError("invalid_supersedes_chapter")
+    shared = new.keys() & old.keys()
+    changed = [
+        {"sid": sid, "old_hash": old[sid], "new_hash": new[sid]}
+        for sid in sorted(shared) if old[sid] != new[sid]
+    ]
+    return {
+        "changed": changed,
+        "added": sorted(new.keys() - old.keys()),
+        "removed": sorted(old.keys() - new.keys()),
+        "unchanged_count": len(shared) - len(changed),
+    }
 
 
 def _brand_patterns(manifest: str, lender_code: str) -> list[tuple[re.Pattern, str]]:
@@ -90,9 +112,8 @@ def policy_capture(
     lender_code: str,
     policy_id: str,
     title: str,
-    amendment_date: str | None,
-    published_date: str,
-    effective_from: str,
+    published_date: str | None,
+    effective_from: str | None,
     brands: list[str],
     channel: str,
     doc_class: str,
@@ -102,12 +123,18 @@ def policy_capture(
     source_file: str,
     topics: list[str],
     signed_as: str,
+    source_path: str,
+    source_sha256: str,
+    source_kind: Literal["pdf", "html"],
+    retrieved_at: str,
+    retrieved_by: str,
+    amendment_date: str | None = None,
+    date_basis: Literal["lender", "retrieved"] = "lender",
+    supersedes: str | None = None,
     replaces_capture: str | None = None,
-    pdf_base64: str | None = None,
-    pdf_vault_path: str | None = None,
     dry_run: bool = False,
 ) -> dict:
-    """Capture verbatim policy text and QA results from a lender PDF."""
+    """Capture verbatim policy text and QA results from a staged lender original."""
     try:
         root = config.LENDER_POLICY_ROOT
         if not exact_vault_path(root).is_dir():
@@ -119,8 +146,10 @@ def policy_capture(
             raise ValueError("invalid lender_code or policy_id")
         if doc_class not in {"credit-policy", "product-guide"}:
             raise ValueError("invalid_doc_class")
-        if not source_file.endswith(".pdf") or any(char in source_file for char in "[]"):
-            raise ValueError("source_file must be a .pdf filename")
+        if source_kind not in {"pdf", "html"}:
+            raise ValueError("invalid_source_kind")
+        if (source_kind == "pdf" and not source_file.endswith(".pdf")) or any(char in source_file for char in "[]"):
+            raise ValueError("invalid_source_file")
         path_component(source_file)
         if (not title.strip() or title.splitlines() != [title]
                 or not signed_as.strip() or signed_as.splitlines() != [signed_as] or "|" in signed_as):
@@ -129,9 +158,26 @@ def policy_capture(
         if not slug:
             raise ValueError("title must contain a letter or number")
 
-        _date(published_date, "published_date")
-        _date(effective_from, "effective_from")
-        version_date = _date(amendment_date, "amendment_date") if amendment_date is not None else published_date
+        retrieved = _retrieval_time(retrieved_at)
+        if not retrieved_by.strip() or retrieved_by.splitlines() != [retrieved_by]:
+            raise ValueError("invalid_retrieved_by")
+        if date_basis == "lender":
+            if amendment_date is None:
+                raise ValueError("amendment_date_required")
+            version_date = _date(amendment_date, "amendment_date")
+            version_kind = "amended"
+        elif date_basis == "retrieved":
+            if amendment_date is not None:
+                raise ValueError("amendment_date_must_be_null")
+            version_date = retrieved.astimezone(_AEST).date().isoformat()
+            version_kind = "retrieved"
+        else:
+            raise ValueError("invalid_date_basis")
+        for field, value in (("published_date", published_date), ("effective_from", effective_from)):
+            if value is not None:
+                _date(value, field)
+            elif date_basis == "lender":
+                raise ValueError(f"invalid_date: {field} must be YYYY-MM-DD")
         if replaces_capture is not None:
             exact_vault_path(replaces_capture)
 
@@ -141,21 +187,20 @@ def policy_capture(
         principal = identity.principal_id
         captured_by = f"{signed_as} ({principal})"
 
-        pdf = _pdf_bytes(pdf_base64, pdf_vault_path)
-        digest = vault.compute_revision(pdf)
-        chapter = f"{lender}/Base/Chapters/{lender_code}-{policy_id}-{slug}-amended-{version_date}.md"
-        if reason := _existing_capture(chapter, digest):
+        data = read_staged(source_path, source_sha256)
+        chapter = f"{lender}/Base/Chapters/{lender_code}-{policy_id}-{slug}-{version_kind}-{version_date}.md"
+        if reason := _existing_capture(chapter, source_sha256):
             return {"error": reason, "path": chapter}
-        source = f"{lender}/Base/_Sources/{digest[7:19]}-{source_file}"
-        source_path = exact_vault_path(source)
+        source = f"{lender_code}/{source_sha256[7:]}.{source_kind}"
         log = f"{root}/_log.md"
         log_path = exact_vault_path(log)
         if log_path.exists() and not log_path.is_file():
             raise ValueError("capture_log_is_not_a_file")
 
         clutter = config.LENDER_POLICY_CLUTTER_LINES
-        extracted = extract_pdf(
-            pdf, clutter=DEFAULT_CLUTTER if clutter is None else frozenset(clutter.splitlines()),
+        extractor = extract_pdf if source_kind == "pdf" else extract_html
+        extracted = extractor(
+            data, clutter=DEFAULT_CLUTTER if clutter is None else frozenset(clutter.splitlines()),
             brands=_brand_patterns(f"{lender}/_manifest.md", lender_code),
         )
         now = datetime.now(_AEST)
@@ -170,7 +215,7 @@ def policy_capture(
             "channel": channel,
             "policy_id": policy_id,
             "title": title,
-            "version_label": f"amended {version_date}",
+            "version_label": f"{version_kind} {version_date}",
             "published_date": published_date,
             "amendment_date": amendment_date,
             "effective_from": effective_from,
@@ -178,17 +223,19 @@ def policy_capture(
             "captured_date": now.date().isoformat(),
             "captured_by": captured_by,
             "source_system": source_system,
+            "source_kind": source_kind,
+            "date_basis": date_basis,
             "source_url": source_url,
             "source_entry_id": source_entry_id,
             "source_file": source_file,
-            "source_sha256": digest,
+            "source_sha256": source_sha256,
             "source_pages": extracted.pages,
-            "source_store": f"[[{source}]]",
-            "extractor_version": "lpc-1",
+            "source_store": source,
+            "extractor_version": "lpc-2",
             "extraction": {},
             "sections": len(extracted.sections),
             "status": "current",
-            "supersedes": None,
+            "supersedes": supersedes,
             "superseded_by": None,
             "replaces_capture": replaces_capture,
             "amended_by": [],
@@ -198,9 +245,12 @@ def policy_capture(
             "client_applications": [],
             "read_policy": "section-only",
         }
-        numeric_check, qa_notes = numeric_qa(extracted.pdf_text, render_body(meta, extracted.sections))
+        numeric_check, qa_notes = numeric_qa(
+            extracted.source_text, render_body(meta, extracted.sections), source_kind=source_kind,
+            repeated_cells=extracted.repeated_cells,
+        )
         meta["extraction"] = {
-            "method": "pdfplumber",
+            "method": "pdfplumber" if source_kind == "pdf" else "html5lib",
             "tables_rebuilt": extracted.tables_rebuilt,
             "tables_unverified": extracted.tables_unverified,
             "numeric_check": numeric_check,
@@ -211,27 +261,44 @@ def policy_capture(
         markdown = render_chapter(meta, extracted.sections)
         result = {"path": chapter, "source_path": source, "status": meta["status"],
                   "extraction": meta["extraction"], "dry_run": dry_run}
+        report = None
+        if supersedes is not None:
+            report = _change_report(supersedes, markdown, meta, lender)
+            result["change_report"] = report
         if dry_run:
             return {**result, "markdown": markdown}
 
         if len(markdown.encode("utf-8")) > config.MAX_CONTENT_SIZE:
             raise ValueError("chapter_over_size_cap")
-        if not source_path.exists():
-            try:
-                create_base_file(source, pdf, actor=principal)
-            except FileExistsError:
-                pass  # A concurrent capture may have stored this source.
-            else:
-                source_path = None
-        if source_path is not None and vault.compute_revision(read_pdf(exact_vault_path(source))) != digest:
-            raise ValueError("source_path_exists")
+        store_original(source, data, {
+            "sha256": source_sha256,
+            "lender_code": lender_code,
+            "source_kind": source_kind,
+            "source_system": source_system,
+            "source_url": source_url,
+            "source_entry_id": source_entry_id,
+            "source_file": source_file,
+            "bytes": len(data),
+            "retrieved_at": retrieved_at,
+            "retrieved_by": retrieved_by,
+            "lender_date": amendment_date,
+            "date_basis": date_basis,
+            "first_chapter": chapter,
+        })
         try:
             create_base_file(chapter, markdown, actor=principal)
-        except FileExistsError:
-            return {"error": _existing_capture(chapter, digest) or "path_exists", "path": chapter}
+        except (ValueError, OSError) as exc:
+            reason = str(exc)
+            if isinstance(exc, FileExistsError):
+                reason = _existing_capture(chapter, source_sha256) or "path_exists"
+            return {**result, "error": reason, "message": "Original retained in the source store."}
         # An activity line must stay a single line even with a configured principal label.
         log_actor = " ".join(captured_by.replace("|", " ").split())
-        line = f"{now:%Y-%m-%d %H:%M} AEST | {log_actor} | capture | {chapter} | {meta['status']}\n"
+        line = f"{now:%Y-%m-%d %H:%M} AEST | {log_actor} | capture | {chapter} | {meta['status']}"
+        if report is not None:
+            line += (f" | changed: {len(report['changed'])}, added: {len(report['added'])}, "
+                     f"removed: {len(report['removed'])}, unchanged: {report['unchanged_count']}")
+        line += "\n"
         for _ in range(3):
             append_result = json.loads(vault_append(log, line, atomic_line=True, actor=principal))
             if not append_result.get("conflict"):
