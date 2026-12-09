@@ -297,6 +297,11 @@ def policy_capture(
             extracted.source_text, render_body(meta, extracted.sections), source_kind=source_kind,
             repeated_cells=extracted.repeated_cells,
         )
+        if extracted.history_boundary_lines:
+            boundary_note = "history_heading_boundary_uncertain (numbered lines):\n" + "\n".join(
+                extracted.history_boundary_lines
+            )
+            qa_notes = "\n".join(filter(None, (qa_notes, boundary_note)))
         meta["extraction"] = {
             "method": "pdfplumber" if source_kind == "pdf" else "html5lib",
             "tables_rebuilt": extracted.tables_rebuilt,
@@ -304,7 +309,7 @@ def policy_capture(
             "numeric_check": numeric_check,
             "qa_notes": qa_notes,
         }
-        if numeric_check == "failed" or extracted.tables_unverified:
+        if numeric_check == "failed" or extracted.tables_unverified or extracted.history_boundary_lines:
             meta["status"] = "quarantined"
         markdown = render_chapter(meta, extracted.sections)
         result = {"path": chapter, "source_path": source, "status": meta["status"],

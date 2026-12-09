@@ -70,6 +70,12 @@ def test_numbered_history_keeps_policy_anchors(policy_vault, with_toc):
     if with_toc:
         opening = ["Contents", "1 Eligibility ....... 2", "2 Exceptions ....... 2", *opening]
     result = capture_pdf(pdf(opening, ["1 Eligibility", "2 Exceptions"]), dry_run=True)
+    if not with_toc:
+        assert result["status"] == "quarantined"
+        assert "1 Amended wording." in result["extraction"]["qa_notes"]
+        assert all(line in result["markdown"] for line in [*opening, "1 Eligibility", "2 Exceptions"])
+        return
+    assert result["status"] == "current"
     sections = parse_chapter(result["markdown"])
     history, eligibility, exceptions = sections[-3:]
     assert (history["number"], history["pages"]) == ("change-history", (1, 1))
@@ -96,6 +102,14 @@ def test_history_boundary_without_contents(policy_vault, history_entries, break_
                  [*history_entries[break_at:], *headings]]
     result = capture_pdf(pdf(*pages), dry_run=True)
     assert result["extraction"]["numeric_check"] == "passed"
+    if len(history_entries) > 1:
+        assert result["status"] == "quarantined"
+        notes = result["extraction"]["qa_notes"]
+        assert "history_heading_boundary_uncertain" in notes
+        assert all(entry in notes for entry in history_entries)
+        assert all(line in result["markdown"] for line in [*history_entries, *headings])
+        return
+    assert result["status"] == "current"
     history, *policy = parse_chapter(result["markdown"])
     assert history["sid"] == "WBC-03.16-change-history"
     assert history["pages"] == (1, len(pages))
