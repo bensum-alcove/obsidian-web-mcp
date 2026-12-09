@@ -117,13 +117,12 @@ class Fragment:
     text: str
 
 
-def _column_fragments(line: dict) -> list[Fragment]:
+def _column_fragments(line: dict, *, gap_em: float = 0.5) -> list[Fragment]:
     chars = line["chars"]
-    # Normal word spaces are smaller than half an em. These splits are only
-    # candidates: nearby rows must corroborate the columns before rebuilding.
+    # Nearby rows must corroborate the candidate splits before rebuilding.
     splits = [
         index for index, (left, right) in enumerate(pairwise(chars), start=1)
-        if right["x0"] - left["x1"] >= 0.5 * max(left["size"], right["size"])
+        if right["x0"] - left["x1"] >= gap_em * max(left["size"], right["size"])
     ]
     if not splits:
         return [Fragment(line["x0"], max(c["x1"] for c in chars),
@@ -190,8 +189,15 @@ def _continues_borderless_table(row: list[Fragment], headers: list[Fragment]) ->
             or (len(row) > 1 and abs(row[0].left - left.left) <= 1))
 
 
+def _matches_column(cell: Fragment, headers: list[Fragment]) -> bool:
+    return any(abs(cell.left - header.left) <= 1 for header in headers)
+
+
 def _borderless_blocks(page: Page, lines: list[dict]) -> list[tuple[tuple[float, float], Block]]:
     fragments = [_column_fragments(line) for line in lines]
+    # Near a normal word gap, demand a repeated column start and keep the
+    # result positioned. The tighter split can also occur within prose.
+    dense = [_column_fragments(line, gap_em=0.3) for line in lines]
     positioned = []
     index = 0
     while index < len(lines):
@@ -199,27 +205,52 @@ def _borderless_blocks(page: Page, lines: list[dict]) -> list[tuple[tuple[float,
         headers = fragments[index]
         boundary = _prose_boundary(first["text"], headers)
         end = index + 1
+        compact = False
+        if not boundary and end < len(lines) and len(dense[index]) >= max(3, len(headers) + 1):
+            row = dense[end]
+            compact = (
+                lines[end]["top"] - first["top"] <= 3 * max(cell.size for cell in headers)
+                and _matches_column(row[0], dense[index][:1])
+                and any(_matches_column(cell, dense[index][1:]) for cell in row[1:])
+            )
+            if compact:
+                headers = dense[index]
+        table_rows = dense if compact else fragments
         if len(headers) > 1 and not boundary:
-            row_gap = 3 * max(cell.size for cell in headers)
-            for j in range(end, len(lines)):
-                row = fragments[j]
-                if lines[j]["top"] - lines[j - 1]["top"] > row_gap:
+            font_size = max(cell.size for cell in headers)
+            row_gap = 3 * font_size
+            while end < len(lines):
+                row = table_rows[end]
+                gap = lines[end]["top"] - lines[end - 1]["top"]
+                if gap > row_gap:
+                    # An isolated value can sit on the same taller row rhythm
+                    # as the next aligned row. Keep both with their headers.
+                    if (len(row) == 1 and row[0].left >= headers[1].left - font_size
+                            and end + 1 < len(lines)):
+                        next_row = table_rows[end + 1]
+                        next_gap = lines[end + 1]["top"] - lines[end]["top"]
+                        if (gap <= 2 * row_gap and abs(next_gap - gap) <= font_size
+                                and not _prose_boundary(lines[end + 1]["text"], next_row)
+                                and _matches_column(next_row[0], headers[:1])
+                                and any(_matches_column(cell, headers[1:]) for cell in next_row[1:])):
+                            end += 2
+                            continue
                     break
-                if abs(row[0].left - headers[0].left) <= 1 and _prose_boundary(lines[j]["text"], row):
+                if _matches_column(row[0], headers[:1]) and _prose_boundary(lines[end]["text"], row):
                     break
                 if not _continues_borderless_table(row, headers):
                     # A first-column-only row between other table rows still
                     # belongs to the table. A prose paragraph can end it.
-                    if (j + 1 == len(lines) or row[-1].right > headers[1].left
-                        or not _continues_borderless_table(fragments[j + 1], headers)):
+                    if (end + 1 == len(lines) or row[-1].right > headers[1].left
+                        or not _continues_borderless_table(table_rows[end + 1], headers)):
                         break
-                end = j + 1
+                end += 1
 
         wide_gap = any(right.left - left.right >= 2 * max(left.size, right.size)
                        for left, right in pairwise(headers))
         if end > index + 1 or (wide_gap and not boundary):
-            rows = fragments[index:end]
-            grid = _borderless_grid(rows)
+            rows = table_rows[index:end]
+            grid = None if compact else _borderless_grid(rows)
             block = (Block(page.page_number, render_table(grid), "rebuilt") if grid is not None
                      else Block(page.page_number, unverified_table(_column_layout(rows)), "unverified"))
         else:

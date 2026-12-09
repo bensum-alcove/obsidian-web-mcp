@@ -6,10 +6,10 @@ from obsidian_vault_mcp.lender_policy.format import parse_chapter, section_hash
 from tests.test_lender_policy import capture_pdf, pdf, policy_vault, text_at
 
 
-def capture_layout(rows):
+def capture_layout(rows, *, leading=22):
     drawing = text_at("1 Eligibility", 40, 750)
     for y, row in enumerate(rows):
-        drawing += "".join(text_at(text, x, 710 - y * 22) for text, x in row)
+        drawing += "".join(text_at(text, x, 710 - y * leading) for text, x in row)
     result = capture_pdf(pdf(drawing), dry_run=True)
     section, = parse_chapter(result["markdown"])
     assert section["hash"] == section_hash(section["text"])
@@ -17,24 +17,39 @@ def capture_layout(rows):
     return result, section
 
 
-@pytest.mark.parametrize("headers,sparse", [
-    ([("Rule", 40), ("A", 67), ("B", 79)], False),
-    ([("Rule", 40), ("Standard", 205), ("Investor", 405)], True),
-], ids=["compact", "wide-sparse"])
-def test_moving_value_preserves_column_evidence(policy_vault, headers, sparse):
+@pytest.mark.parametrize("headers,last_row,leading", [
+    ([("Rule", 40), ("A", 67), ("B", 79)], [], 22),
+    ([("Rule", 40), ("A", 64.5), ("B", 75.5)], [], 22),
+    (
+        [("Rule", 40), ("Standard", 205), ("Investor", 405)],
+        [("Valuation", 40), ("Desk", 205), ("Full", 405)],
+        22,
+    ),
+    (
+        [("Rule", 40), ("Standard", 165), ("Investor", 300), ("Construction", 440)],
+        [("Valuation", 40), ("Desk", 165), ("Full", 300), ("Site", 440)],
+        32,
+    ),
+], ids=["compact", "dense-compact", "wide-sparse", "tall-wide-sparse"])
+def test_moving_value_preserves_column_evidence(policy_vault, headers, last_row, leading):
     captures = []
-    for _, x in headers[1:]:
-        row = ([] if sparse else [("Rule", 40)]) + [("Yes", x)]
+    for _, x in headers[1:3]:
+        row = ([] if last_row else [("Rule", 40)]) + [("Yes", x)]
         rows = [headers, row]
-        if sparse:
-            rows.append([("Valuation", 40), ("Desk", 205), ("Full", 405)])
-        captures.append(capture_layout(rows))
+        if last_row:
+            rows.append(last_row)
+        captures.append(capture_layout(rows, leading=leading))
 
     (left, first), (right, second) = captures
     assert first["text"] != second["text"], (left["status"], right["status"], first["text"])
     assert first["hash"] != second["hash"]
     assert left["status"] == right["status"] == "quarantined"
     assert all("table-unverified" in section["text"] for _, section in captures)
+    if last_row:
+        for (label, _), (_, section) in zip(headers[1:3], captures, strict=True):
+            _, layout = section["text"].split("```text\n", 1)
+            header, row, *_ = layout.splitlines()
+            assert row.index("Yes") == header.index(label)
 
 
 def test_unambiguous_borderless_table_is_current(policy_vault):
