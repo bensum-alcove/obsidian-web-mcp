@@ -32,10 +32,12 @@ TOOL_CLASSES = {
         "vault_search", "vault_search_frontmatter", "vault_semantic_search",
         "vault_query", "vault_answer_context", "vault_entity", "vault_client_context",
         "vault_list", "vault_recent_changes", "vault_stats", "vault_session_start",
+        "policy_legacy_diff",
     }),
     ToolClass.WRITE: frozenset({
         "vault_write", "vault_append", "vault_patch_section", "vault_str_replace",
         "vault_batch_write", "vault_batch_str_replace", "vault_batch_frontmatter_update",
+        "policy_capture",
     }),
     ToolClass.DESTRUCTIVE: frozenset({"vault_move", "vault_delete", "vault_batch_delete"}),
     ToolClass.BO_AUTHORING: frozenset({

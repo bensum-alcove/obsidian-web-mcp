@@ -1,0 +1,153 @@
+"""Canonical chapter Markdown and section hashes (Lender Policy schema §4.1)."""
+
+import hashlib
+import re
+import unicodedata
+from typing import TypedDict
+
+import yaml
+
+COMMENTS = re.compile(r"<!--.*?-->", re.DOTALL)
+NUMBER = r"(?:[0-9]+(?:\.[0-9]+)*|preamble|toc|change-history)"
+HEADING = re.compile(
+    rf"(?P<level>#{{2,6}}) (?P<code>[A-Z0-9]+) (?P<policy_id>[\w.-]+) "
+    rf"§(?P<number>{NUMBER}) (?P<title>.+)"
+)
+SECTION_COMMENT = re.compile(
+    r"<!-- sid: (?P<sid>\S+) \| hash: (?P<hash>sha256:[a-f0-9]{64}) "
+    r"\| pages: (?P<first>[0-9]+)-(?P<last>[0-9]+) -->"
+)
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_CHARACTERS = str.maketrans({
+    "‘": "'", "’": "'", "‛": "'", "′": "'", "“": '"', "”": '"', "″": '"',
+    "–": "-", "—": "-", "−": "-", "\xa0": " ", "√": "✓", "✔": "✓",
+})
+_DATE_FIELDS = {
+    "published_date", "amendment_date", "effective_from", "effective_to",
+    "captured_date", "last_verified",
+}
+
+
+class SectionInput(TypedDict):
+    number: str
+    title: str
+    pages: tuple[int, int]
+    text: str
+
+
+class Section(SectionInput):
+    sid: str
+    level: int
+    hash: str
+    start_line: int
+    end_line: int
+
+
+def normalise(text: str) -> str:
+    text = COMMENTS.sub("", text)
+    text = unicodedata.normalize("NFKC", text).translate(_CHARACTERS)
+    return " ".join(text.split())
+
+
+def section_hash(text: str) -> str:
+    return "sha256:" + hashlib.sha256(normalise(text).encode("utf-8")).hexdigest()
+
+
+def split_frontmatter(markdown: str) -> tuple[int, list[str]]:
+    """Return the first body line's one-based position and the body lines."""
+    lines = markdown.splitlines()
+    if lines and lines[0] == "---":
+        for index, line in enumerate(lines[1:], start=1):
+            if line in ("---", "..."):
+                return index + 2, lines[index + 1:]
+    return 1, lines
+
+
+def fence_at(line: str, open_fence: str = "") -> str:
+    match = FENCE.fullmatch(line)
+    if match is None:
+        return open_fence
+    marker, info = match.groups()
+    if not open_fence:
+        if marker[0] == "`" and "`" in info:
+            return ""
+        return marker
+    if marker[0] == open_fence[0] and len(marker) >= len(open_fence) and not info.strip():
+        return ""
+    return open_fence
+
+
+def parse_chapter(markdown: str) -> list[Section]:
+    """Read canonical sections, with inclusive, one-based file line ranges."""
+    first_line, lines = split_frontmatter(markdown)
+    sections: list[Section] = []
+    starts: list[int] = []
+    fence = ""
+    for index, line in enumerate(lines[:-1]):
+        fence = fence_at(line, fence)
+        if fence:
+            continue
+        heading = HEADING.fullmatch(line)
+        comment = SECTION_COMMENT.fullmatch(lines[index + 1]) if heading else None
+        if not heading or not comment:
+            continue
+        level, code, policy_id, number, title = heading.groups()
+        sid, digest, first, last = comment.groups()
+        if sid != f"{code}-{policy_id}-{number}":
+            continue
+        starts.append(index)
+        sections.append(Section(
+            sid=sid, number=number, title=title, level=len(level), hash=digest,
+            pages=(int(first), int(last)), text="", start_line=index + first_line, end_line=0,
+        ))
+    for section, start, end in zip(sections, starts, starts[1:] + [len(lines)]):
+        section["text"] = "\n".join(lines[start + 2:end])
+        section["end_line"] = end + first_line - 1
+    return sections
+
+
+def find_section(markdown: str, sid: str) -> Section | None:
+    return next((section for section in parse_chapter(markdown) if section["sid"] == sid), None)
+
+
+class _QuotedDate(str):
+    pass
+
+
+class _ChapterDumper(yaml.SafeDumper):
+    pass
+
+
+_ChapterDumper.add_representer(
+    _QuotedDate, lambda dumper, value: dumper.represent_scalar("tag:yaml.org,2002:str", value, style='"')
+)
+
+
+def render_body(meta: dict, sections: list[SectionInput]) -> str:
+    code, policy_id = meta["lender_code"], meta["policy_id"]
+    lines = [
+        f"# {code} {policy_id} {meta['title']} — {meta['version_label']}",
+        "",
+        "> Lender text only (T1). Nothing in this file is Alcove interpretation. "
+        f"Write-protected. Alcove notes: {meta['lender']}/Alcove/.",
+        "",
+    ]
+    for section in sections:
+        number, title, text = section["number"], section["title"], section["text"]
+        first, last = section["pages"]
+        level = "#" * min(number.count(".") + 2, 6)
+        lines.extend([
+            f"{level} {code} {policy_id} §{number} {title}",
+            f"<!-- sid: {code}-{policy_id}-{number} | hash: {section_hash(text)} | pages: {first}-{last} -->",
+            text,
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def render_chapter(meta: dict, sections: list[SectionInput]) -> str:
+    dates_quoted = {
+        key: _QuotedDate(value) if key in _DATE_FIELDS and value is not None else value
+        for key, value in meta.items()
+    }
+    header = yaml.dump(dates_quoted, Dumper=_ChapterDumper, allow_unicode=True, sort_keys=False)
+    return f"---\n{header}---\n\n{render_body(meta, sections)}"

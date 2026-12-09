@@ -12,6 +12,7 @@ dependencies = [
     "fastembed>=0.8.0",
     "sqlite-vec>=0.1.9",
     "ruamel-yaml>=0.18.0",
+    "pdfplumber>=0.11.10,<0.12",
 ]
 
 [project.optional-dependencies]

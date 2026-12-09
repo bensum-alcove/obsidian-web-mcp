@@ -1,0 +1,218 @@
+"""Extract ordered, verbatim sections and tables from the PDF text layer."""
+
+from dataclasses import dataclass
+from io import BytesIO
+import re
+
+import pdfplumber
+from pdfplumber.page import Page
+from pdfplumber.table import Table
+from pdfplumber.utils import extract_text
+
+from .format import SectionInput, normalise
+
+DEFAULT_CLUTTER = frozenset({"Logout", "Contact Us", "Comment on this policy", "Rate this policy"})
+_NUMBERED = re.compile(r"^([0-9]+(?:\.[0-9]+)*)\s+(.+)$")
+_TOC_LABEL = re.compile(r"(?:table of )?contents:?", re.IGNORECASE)
+_CHANGE_LABEL = re.compile(
+    r"(?:(?:document |version |revision )?history|change (?:history|log)|changelog):?",
+    re.IGNORECASE,
+)
+_LEADERS = re.compile(r"\s*(?:\.{2,}|…+)\s*[0-9]+\s*$")
+_PAGE_TRAILER = re.compile(r"\s+[0-9]+\s*$")
+_TICKS = str.maketrans("√✔", "✓✓")
+
+
+@dataclass(frozen=True)
+class Block:
+    page: int
+    text: str
+    table: str = ""
+
+
+@dataclass(frozen=True)
+class Extraction:
+    sections: list[SectionInput]
+    pdf_text: str
+    pages: int
+    tables_rebuilt: int
+    tables_unverified: int
+
+
+def _inside(char: dict, bounds: tuple) -> bool:
+    left, top, right, bottom = bounds
+    x = (char["x0"] + char["x1"]) / 2
+    y = (char["top"] + char["bottom"]) / 2
+    return left <= x < right and top <= y < bottom
+
+
+def _table_grid(table: Table, chars: list[dict]) -> list[list[str]] | None:
+    cells = {
+        cell: value
+        for row, values in zip(table.rows, table.extract(), strict=True)
+        for cell, value in zip(row.cells, values, strict=True)
+        if cell is not None
+    }
+    xs = sorted({x for left, _, right, _ in cells for x in (left, right)})
+    ys = sorted({y for _, top, _, bottom in cells for y in (top, bottom)})
+    x_indices = {x: i for i, x in enumerate(xs)}
+    y_indices = {y: i for i, y in enumerate(ys)}
+    grid = [[None] * (len(xs) - 1) for _ in range(len(ys) - 1)]
+    for (left, top, right, bottom), value in cells.items():
+        for y in range(y_indices[top], y_indices[bottom]):
+            for x in range(x_indices[left], x_indices[right]):
+                if grid[y][x] is not None:
+                    return None
+                grid[y][x] = value
+    if not grid or any(value is None for row in grid for value in row):
+        return None
+    if any(sum(_inside(char, bbox) for bbox in cells) != 1 for char in chars):
+        return None
+    # Preserve the lender's line breaks inside cells, escaping only pipe syntax.
+    return [[value.replace("|", r"\|").replace("\n", "<br>").translate(_TICKS)
+             for value in row] for row in grid]
+
+
+def _table_block(page: Page, table: Table, chars: list[dict]) -> Block:
+    grid = _table_grid(table, chars)
+    if grid is None:
+        text = extract_text(chars, layout=True).strip("\n")
+        fence = "`" * max(3, 1 + max((len(m[0]) for m in re.finditer(r"`+", text)), default=0))
+        return Block(
+            page.page_number,
+            f"\n<!-- table-unverified: cells do not form a complete, unambiguous grid -->\n"
+            f"{fence}text\n{text}\n{fence}\n",
+            "unverified",
+        )
+
+    def row(values: list[str]) -> str:
+        return "| " + " | ".join(values) + " |"
+
+    text = "\n".join([row(grid[0]), row(["---"] * len(grid[0])), *(row(v) for v in grid[1:])])
+    return Block(page.page_number, f"\n{text}\n", "rebuilt")
+
+
+def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
+    tables = page.find_tables()
+    positioned = [
+        ((table.bbox[1], table.bbox[0]),
+         _table_block(page, table, [char for char in page.chars if _inside(char, table.bbox)]))
+        for table in tables
+    ]
+    prose = page.filter(
+        lambda obj: obj["object_type"] == "char" and not any(_inside(obj, t.bbox) for t in tables)
+    )
+    positioned.extend(
+        ((line["top"], line["x0"]), Block(page.page_number, line["text"]))
+        for line in prose.extract_text_lines(return_chars=False)
+        if line["text"] not in clutter and not line["text"].startswith("Home View")
+    )
+    return [block for _, block in sorted(positioned, key=lambda pair: pair[0])]
+
+
+def _toc_entries(blocks: list[Block], start: int) -> tuple[int, set[tuple[str, str]]]:
+    """Find the first body heading matching the preceding contents catalogue."""
+    entries: set[tuple[str, str]] = set()
+    for index in range(start + 1, len(blocks)):
+        block = blocks[index]
+        match = _NUMBERED.fullmatch(block.text) if not block.table else None
+        if not match:
+            continue
+        number, title = match.groups()
+        leaderless = _LEADERS.sub("", title)
+        key = number, normalise(title)
+        if key in entries and title == leaderless:
+            return index, entries
+        entries.add((number, normalise(leaderless)))
+        # Single spaces between a title and page number are common in PDFs.
+        if without_page := _PAGE_TRAILER.sub("", leaderless):
+            entries.add((number, normalise(without_page)))
+    # An unmatchable heading could be a partial or differently formatted TOC.
+    # Keep every entry verbatim and resume numbering after its last leader row.
+    leader_rows = [
+        index for index in range(start + 1, len(blocks)) if _LEADERS.search(blocks[index].text)
+    ]
+    return (leader_rows[-1] + 1 if leader_rows else start + 1), set()
+
+
+def _sections(
+    blocks: list[Block], brands: list[tuple[re.Pattern, str]]
+) -> list[SectionInput]:
+    sections: list[SectionInput] = []
+    lines: list[str] = []
+    seen: set[str] = set()
+    pending_pages: list[int] = []
+    toc_start = next((i for i, block in enumerate(blocks)
+                      if not block.table and _TOC_LABEL.fullmatch(block.text)), -1)
+    toc_end, entries = _toc_entries(blocks, toc_start) if toc_start >= 0 else (-1, set())
+
+    def start_section(number: str, title: str, page: int) -> None:
+        if sections:
+            sections[-1]["text"] = "\n".join(lines)
+            lines.clear()
+        seen.add(number)
+        sections.append(SectionInput(number=number, title=title, pages=(page, page), text=""))
+
+    for index, block in enumerate(blocks):
+        if not block.text:
+            pending_pages.append(block.page)
+            continue
+        first = pending_pages[0] if pending_pages else block.page
+        if index == toc_start:
+            start_section("toc", block.text, first)
+            heading = True
+        elif (not block.table and not toc_start < index < toc_end
+              and "change-history" not in seen and _CHANGE_LABEL.fullmatch(block.text)):
+            start_section("change-history", block.text, first)
+            heading = True
+        else:
+            match = _NUMBERED.fullmatch(block.text) if not block.table else None
+            heading = bool(
+                match and match[1] not in seen and not toc_start < index < toc_end
+                and (not sections or sections[-1]["number"] != "change-history")
+                and (not entries or index < toc_start
+                     or (match[1], normalise(match[2])) in entries)
+            )
+            if heading:
+                start_section(*match.groups(), first)
+        if not sections:
+            start_section("preamble", "Preamble", first)
+        for page in pending_pages:
+            lines.append(f"<!-- p.{page} -->")
+        pending_pages.clear()
+        sections[-1]["pages"] = (sections[-1]["pages"][0], block.page)
+        if not heading:
+            for line in block.text.split("\n"):
+                for code in dict.fromkeys(code for pattern, code in brands if pattern.search(line)):
+                    lines.append(f"<!-- brand-only: {code} -->")
+                lines.append(line)
+
+    if not sections:
+        # A document can contain only the configured clutter.
+        start_section("preamble", "Preamble", pending_pages[0])
+    for page in pending_pages:
+        lines.append(f"<!-- p.{page} -->")
+        sections[-1]["pages"] = (sections[-1]["pages"][0], page)
+    sections[-1]["text"] = "\n".join(lines)
+    return sections
+
+
+def extract_pdf(
+    pdf: bytes, *, clutter: frozenset[str] = DEFAULT_CLUTTER,
+    brands: list[tuple[re.Pattern, str]] | None = None,
+) -> Extraction:
+    blocks: list[Block] = []
+    original: list[str] = []
+    with pdfplumber.open(BytesIO(pdf)) as document:
+        for page in document.pages:
+            original.append(page.extract_text())
+            blocks.append(Block(page.page_number, ""))
+            blocks.extend(_page_blocks(page, clutter))
+            page.close()
+    if not any(text.strip() for text in original):
+        raise ValueError("no_text_layer")
+    return Extraction(
+        _sections(blocks, brands or []), "\n".join(original), len(original),
+        sum(block.table == "rebuilt" for block in blocks),
+        sum(block.table == "unverified" for block in blocks),
+    )

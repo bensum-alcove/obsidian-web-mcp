@@ -23,6 +23,7 @@ from starlette.routing import Route
 from urllib.parse import urlparse
 
 from .access_control import should_register
+from . import config
 from .config import VAULT_ACCESS_MODE, VAULT_BASE_URL, VAULT_MCP_PORT, VAULT_MCP_TOKEN, VAULT_PATH
 from .frontmatter_index import FrontmatterIndex
 from .tool_profiles import ProfiledFastMCP
@@ -145,6 +146,8 @@ def tool_gate(*, name: str, description: str, annotations: dict):
 
 # --- Register all tools ---
 
+from .lender_policy.capture import policy_capture as _policy_capture
+from .lender_policy.legacy import policy_legacy_diff as _policy_legacy_diff
 from .tools.read import vault_read as _vault_read, vault_batch_read as _vault_batch_read, vault_read_section as _vault_read_section
 from .tools.write import vault_write as _vault_write, vault_batch_frontmatter_update as _vault_batch_frontmatter_update, vault_patch_section as _vault_patch_section, vault_append as _vault_append, vault_batch_write as _vault_batch_write, vault_str_replace as _vault_str_replace, vault_batch_str_replace as _vault_batch_str_replace
 from .tools.search import vault_search as _vault_search, vault_search_frontmatter as _vault_search_frontmatter
@@ -446,6 +449,59 @@ def vault_append(
     except Exception:
         pass
     return result
+
+
+@tool_gate(
+    name="policy_capture",
+    description="Capture a lender PDF as a write-once policy chapter with numeric and table QA.",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def policy_capture(
+    lender_folder: str,
+    lender_code: str,
+    policy_id: str,
+    title: str,
+    amendment_date: str | None,
+    published_date: str,
+    effective_from: str,
+    brands: list[str],
+    channel: str,
+    doc_class: str,
+    source_system: str,
+    source_url: str,
+    source_entry_id: str,
+    source_file: str,
+    topics: list[str],
+    signed_as: str,
+    replaces_capture: str | None = None,
+    pdf_base64: str | None = None,
+    pdf_vault_path: str | None = None,
+    dry_run: bool = False,
+) -> str:
+    result = _policy_capture(
+        lender_folder=lender_folder, lender_code=lender_code, policy_id=policy_id, title=title,
+        amendment_date=amendment_date, published_date=published_date, effective_from=effective_from,
+        brands=brands, channel=channel, doc_class=doc_class, source_system=source_system,
+        source_url=source_url, source_entry_id=source_entry_id, source_file=source_file,
+        topics=topics, signed_as=signed_as, replaces_capture=replaces_capture,
+        pdf_base64=pdf_base64, pdf_vault_path=pdf_vault_path, dry_run=dry_run,
+    )
+    if result.get("created"):
+        try:
+            _schedule_reindex(result["path"])
+            _schedule_reindex(f"{config.LENDER_POLICY_ROOT}/_log.md")
+        except Exception:
+            pass
+    return json.dumps(result, ensure_ascii=False)
+
+
+@tool_gate(
+    name="policy_legacy_diff",
+    description="Compare legacy and canonical policy text and report unmatched line spans.",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def policy_legacy_diff(legacy_path: str, capture_path: str) -> str:
+    return json.dumps(_policy_legacy_diff(legacy_path, capture_path), ensure_ascii=False)
 
 
 @tool_gate(

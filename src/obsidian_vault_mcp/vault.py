@@ -345,12 +345,15 @@ def read_file(relative_path: str) -> tuple[str, dict]:
 
 def write_file_atomic(
     relative_path: str,
-    content: str,
+    content: str | bytes,
     create_dirs: bool = True,
     tool: str = "",
     expected_revision: str | None = None,
     correlation_id: str | None = None,
     actor: str | None = None,
+    *,
+    create_only: bool = False,
+    append_line: bool = False,
 ) -> tuple[bool, int]:
     """Write content to a file atomically.
 
@@ -374,25 +377,41 @@ def write_file_atomic(
     that raced past the first check (see vault_lock.py's documented trust
     boundary for exactly which writers this does and doesn't cover).
 
+    create_only publishes with a no-replace link. The binary branch is limited
+    to new lender policy source PDFs. append_line joins the existing bytes
+    and the new line under the same mutation lock.
+
     Every call also emits exactly one mutation-ledger event once the final
     result (success/reject/conflict) is known -- see mutation_ledger.py.
     correlation_id/actor are opaque passthrough fields recorded on that
     event when a caller has them; no current caller supplies them, so they
     are None in practice today.
     """
-    encoded = content.encode("utf-8")
+    binary = isinstance(content, bytes)
+    encoded = content if binary else content.encode("utf-8")
+    new_text = "" if binary else content
     old_hash_for_ledger: str | None = None
     intended_operation = "update"  # refined below once file existence is known; never the invalid "write"
     try:
-        if len(encoded) > config.MAX_CONTENT_SIZE:
-            raise ValueError(
-                f"Content size {len(encoded)} bytes exceeds limit of {config.MAX_CONTENT_SIZE} bytes"
-            )
-
         path = resolve_vault_path(relative_path)
         canonical_path = canonical_vault_relative(path)
+        if (create_only or append_line) and relative_path != canonical_path:
+            raise ValueError("Capture writes require a canonical vault path")
+        limit = config.MAX_CONTENT_SIZE
+        if binary:
+            root = resolve_vault_path(config.LENDER_POLICY_ROOT)
+            parts = path.relative_to(root).parts if path.is_relative_to(root) else ()
+            if (tool != "policy_capture" or not create_only or append_line
+                    or relative_path != canonical_path or len(parts) != 4
+                    or parts[1:3] != ("Base", "_Sources") or path.suffix != ".pdf"):
+                raise ValueError("Binary writes require a new lender policy source PDF")
+            limit = config.LENDER_POLICY_MAX_PDF_BYTES
+        if len(encoded) > limit:
+            raise ValueError(f"Content size {len(encoded)} bytes exceeds limit of {limit} bytes")
 
         with _lock_for_path(path), vault_lock.path_lock(path):
+            if create_only and (path.exists() or path.is_symlink()):
+                raise FileExistsError(f"File already exists: {relative_path}")
             try:
                 current_bytes = path.read_bytes()
             except FileNotFoundError:
@@ -400,6 +419,15 @@ def write_file_atomic(
             old_hash_for_ledger = compute_revision(current_bytes)
             intended_operation = "create" if current_bytes is None else "update"
 
+            if create_only and current_bytes is not None:
+                raise FileExistsError(f"File already exists: {relative_path}")
+            if append_line:
+                existing = current_bytes or b""
+                separator = b"\n" if existing and not existing.endswith(b"\n") else b""
+                encoded = existing + separator + encoded
+                if len(encoded) > limit:
+                    raise ValueError(f"Content size {len(encoded)} bytes exceeds limit of {limit} bytes")
+                new_text = encoded.decode("utf-8")
             _check_revision(relative_path, tool, expected_revision, current_bytes, encoded)
 
             old_content_for_gate = None
@@ -411,7 +439,7 @@ def write_file_atomic(
             # canonical_path (not the caller's raw relative_path) is what the
             # guard evaluates -- see canonical_vault_relative's docstring (BL-1).
             write_ctx = WriteContext(
-                path=canonical_path, old_content=old_content_for_gate, new_content=content, tool=tool
+                path=canonical_path, old_content=old_content_for_gate, new_content=new_text, tool=tool
             )
             if _write_contract_mode() != "off":
                 _enforce_write_contract(write_ctx)
@@ -460,6 +488,10 @@ def write_file_atomic(
                     except FileNotFoundError:
                         revalidate_bytes = None
                     intended_operation = "create" if revalidate_bytes is None else "update"
+                    if append_line and revalidate_bytes != current_bytes:
+                        raise RevisionConflictError(
+                            relative_path, compute_revision(current_bytes), compute_revision(revalidate_bytes)
+                        )
                     _check_revision(relative_path, tool, expected_revision, revalidate_bytes, encoded)
 
                     # BO guard re-evaluation at the activation boundary
@@ -494,11 +526,19 @@ def write_file_atomic(
                                 revalidate_content_for_gate = None
                         fresh_write_ctx = WriteContext(
                             path=canonical_path, old_content=revalidate_content_for_gate,
-                            new_content=content, tool=tool,
+                            new_content=new_text, tool=tool,
                         )
                         bo_guard.enforce(fresh_write_ctx)
 
-                os.replace(tmp_path, path)
+                if (create_only or append_line) and resolve_vault_path(relative_path) != path:
+                    raise ValueError("Capture destination changed during write")
+                if create_only:
+                    # A create cannot overwrite even with concurrency checks in
+                    # shadow/off, or when a file appears after revalidation.
+                    os.link(tmp_path, path)
+                    os.unlink(tmp_path)
+                else:
+                    os.replace(tmp_path, path)
             except BaseException:
                 # Clean up the temp file on any failure
                 try:

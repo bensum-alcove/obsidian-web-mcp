@@ -21,6 +21,7 @@ from obsidian_vault_mcp.access_control import (
 
 KNOWN_MUTATION_TOOLS = {
     "vault_write",
+    "policy_capture",
     "vault_batch_frontmatter_update",
     "vault_move",
     "vault_delete",
@@ -38,6 +39,7 @@ KNOWN_MUTATION_TOOLS = {
 
 KNOWN_READ_TOOLS = {
     "vault_read",
+    "policy_legacy_diff",
     "vault_batch_read",
     "vault_search",
     "vault_search_frontmatter",

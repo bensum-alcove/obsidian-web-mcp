@@ -304,10 +304,20 @@ def vault_batch_str_replace(replacements: list[dict]) -> str:
 
 
 def vault_append(
-    path: str, content: str, ensure_newline: bool = True, expected_revision: str | None = None
+    path: str, content: str, ensure_newline: bool = True, expected_revision: str | None = None,
+    *, atomic_line: bool = False, actor: str | None = None,
 ) -> str:
     """Append content to an existing vault file, creating it if absent."""
     try:
+        if atomic_line:
+            is_new, size = write_file_atomic(
+                path, content, tool="vault_append", expected_revision=expected_revision,
+                actor=actor, append_line=True,
+            )
+            return json.dumps({
+                "path": path, "created": is_new, "size": size,
+                "appended_bytes": len(content.encode("utf-8")),
+            })
         try:
             existing_content, _ = read_file(path)
         except FileNotFoundError:
