@@ -461,8 +461,8 @@ def vault_append(
         "Use date_basis=retrieved with no amendment date for undated sources. "
         "For PDFs, pass ordered {number, title} entries in sections_hint from the document’s own contents or headings. "
         "Use an empty number for an unnumbered heading. "
-        "Without this list the chapter is held back from advice with no_contents_source. "
-        "Hinted headings must match the body in order or the chapter quarantines with sections_hint_mismatch. "
+        "PDFs without a matching section list are cited by page. "
+        "PDF tables are kept as laid out with a visible marker. HTML tables keep their source cell order. "
         "Pass supersedes for a section change report, or dry_run to preview without writes."
     ),
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
