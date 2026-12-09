@@ -25,6 +25,7 @@ from typing import Callable
 
 import frontmatter
 
+from .lender_policy.guard import Mutation
 from . import bo_contract, bo_guard, config, mutation_ledger, vault_lock
 from . import vault
 from .write_contract import WriteContext
@@ -294,6 +295,9 @@ def commit(files: dict[str, str], *, schedule_path: str, expected_revision: str,
     contexts = []
     for relative, content in files.items():
         path = vault.resolve_vault_path(relative)
+        mutation = Mutation(tool, "write", creating=not path.exists())
+        if vault.resolve_vault_path(relative, mutation=mutation) != path:
+            raise PreparationChanged("authoring destination changed during preparation")
         if not path.is_relative_to(root) or path == root or path != config.VAULT_PATH.resolve() / relative:
             raise ValueError("transaction path is outside the canonical authoring namespace")
         encoded = content.encode("utf-8")

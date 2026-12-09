@@ -10,8 +10,6 @@ import shutil
 import stat
 import tempfile
 import threading
-import unicodedata
-import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,6 +18,8 @@ from . import config
 from . import mutation_ledger
 from . import vault_lock
 from .bo_guard import BOGuardError
+from .lender_policy import guard as lender_policy_guard
+from .path_forms import segment_forms
 from .write_contract import (
     PathMutationContext,
     WriteContext,
@@ -183,7 +183,6 @@ def _check_revision(
 
 
 OBSIDIAN_CONFIG_DIR = ".obsidian"
-_MAX_URL_DECODE_ROUNDS = 4
 
 
 def _is_obsidian_segment(segment: str) -> bool:
@@ -202,31 +201,11 @@ def touches_obsidian_config(relative_path: str) -> bool:
     lexical normalisation of `.`/`..`, backslashes, repeated slashes and
     URL-encoding (decoded repeatedly, so `%252Eobsidian` is caught too).
     """
-    forms = [relative_path]
-    decoded = relative_path
-    for _ in range(_MAX_URL_DECODE_ROUNDS):
-        following = urllib.parse.unquote(decoded)
-        if following == decoded:
-            break
-        decoded = following
-        forms.append(decoded)
-
-    for form in forms:
-        segments = unicodedata.normalize("NFKC", form).replace("\\", "/").split("/")
-        if any(_is_obsidian_segment(s) for s in segments):
-            return True
-        normalised: list[str] = []
-        for segment in segments:
-            if segment in ("", "."):
-                continue
-            if segment == "..":
-                if normalised:
-                    normalised.pop()
-                continue
-            normalised.append(segment)
-        if any(_is_obsidian_segment(s) for s in normalised):
-            return True
-    return False
+    return any(
+        _is_obsidian_segment(segment)
+        for raw, collapsed in segment_forms(relative_path)
+        for segment in (*raw, *collapsed)
+    )
 
 
 def _refuse_obsidian_config(relative_path: str) -> None:
@@ -238,7 +217,9 @@ def _refuse_obsidian_config(relative_path: str) -> None:
     )
 
 
-def resolve_vault_path(relative_path: str) -> Path:
+def resolve_vault_path(
+    relative_path: str, *, mutation: lender_policy_guard.Mutation | None = None,
+) -> Path:
     """Resolve a relative path against the vault root, with safety checks.
 
     Raises ValueError if the path escapes the vault, contains null bytes,
@@ -277,6 +258,8 @@ def resolve_vault_path(relative_path: str) -> Path:
     ):
         _refuse_obsidian_config(relative_path)
 
+    if mutation is not None:
+        lender_policy_guard.enforce(relative_path, resolved, mutation)
     return resolved
 
 
@@ -356,6 +339,7 @@ def write_file_atomic(
     create_only: bool = False,
     append_line: bool = False,
     append_unless: re.Pattern[bytes] | None = None,
+    strict_revision: bool = False,
 ) -> tuple[bool, int]:
     """Write content to a file atomically.
 
@@ -425,6 +409,14 @@ def write_file_atomic(
                 if len(encoded) > limit:
                     raise ValueError(f"Content size {len(encoded)} bytes exceeds limit of {limit} bytes")
                 new_text = encoded.decode("utf-8")
+            mutation = lender_policy_guard.Mutation(
+                tool, "write", create_only=create_only, creating=current_bytes is None,
+                old_bytes=current_bytes, new_bytes=encoded,
+            )
+            if resolve_vault_path(relative_path, mutation=mutation) != path:
+                raise ValueError("Vault destination changed during write")
+            if strict_revision and compute_revision(current_bytes) != expected_revision:
+                raise RevisionConflictError(relative_path, expected_revision, compute_revision(current_bytes))
             _check_revision(relative_path, tool, expected_revision, current_bytes, encoded)
 
             old_content_for_gate = None
@@ -485,7 +477,7 @@ def write_file_atomic(
                     except FileNotFoundError:
                         revalidate_bytes = None
                     intended_operation = "create" if revalidate_bytes is None else "update"
-                    if append_line and revalidate_bytes != current_bytes:
+                    if (append_line or strict_revision) and revalidate_bytes != current_bytes:
                         raise RevisionConflictError(
                             relative_path, compute_revision(current_bytes), compute_revision(revalidate_bytes)
                         )
@@ -527,7 +519,7 @@ def write_file_atomic(
                         )
                         bo_guard.enforce(fresh_write_ctx)
 
-                if (create_only or append_line) and resolve_vault_path(relative_path) != path:
+                if (create_only or append_line or strict_revision) and resolve_vault_path(relative_path) != path:
                     raise ValueError("Capture destination changed during write")
                 if create_only:
                     # A create cannot overwrite even with concurrency checks in
@@ -647,6 +639,10 @@ def move_path(
             for target in lock_targets:
                 stack.enter_context(_lock_for_path(target))
                 stack.enter_context(vault_lock.path_lock(target))
+
+            mutation = lender_policy_guard.Mutation("vault_move", "move", destination=(destination, dst))
+            if resolve_vault_path(source, mutation=mutation) != src or resolve_vault_path(destination) != dst:
+                raise ValueError("Vault endpoints changed during move")
 
             if not src.exists():
                 raise FileNotFoundError(f"Source does not exist: {source}")
@@ -782,6 +778,9 @@ def delete_path(
 
     try:
         with _lock_for_path(path), vault_lock.path_lock(path):
+            mutation = lender_policy_guard.Mutation("vault_delete", "delete")
+            if resolve_vault_path(relative_path, mutation=mutation) != path:
+                raise ValueError("Vault target changed during delete")
             if not path.exists():
                 raise FileNotFoundError(f"Path does not exist: {relative_path}")
 

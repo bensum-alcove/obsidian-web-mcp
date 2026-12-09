@@ -125,7 +125,10 @@ _refusal_lock = Lock()
 _refusal_handler: _RefusalHandler | None = None
 
 
-def _log_refusal(identity: AccessContext | None, name: str) -> None:
+def log_refusal(
+    identity: AccessContext | None, name: str, *, rule: str | None = None, shadow: bool = False,
+    signed_as: str | None = None,
+) -> None:
     global _refusal_handler
     try:
         path = (
@@ -138,7 +141,9 @@ def _log_refusal(identity: AccessContext | None, name: str) -> None:
             "profile": identity.profile if identity else None,
             # An arbitrary request name can contain paths or content.
             "tool": name if name in PROFILES["full"] else "<unknown>",
-            "outcome": "refused",
+            "outcome": "would-refuse" if shadow else "refused",
+            **({"rule": rule} if rule is not None else {}),
+            **({"signed_as": signed_as[:200]} if signed_as is not None else {}),
         })
         with _refusal_lock:
             if _refusal_handler is None or _refusal_handler.baseFilename != str(path):
@@ -169,6 +174,6 @@ class ProfiledFastMCP(FastMCP):
     async def call_tool(self, name: str, arguments: dict):
         identity = access_context.get()
         if not self._allows(name, identity):
-            _log_refusal(identity, name)
+            log_refusal(identity, name)
             raise ToolError("Tool not available to this client")
         return await super().call_tool(name, arguments)

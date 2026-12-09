@@ -43,6 +43,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .lender_policy.guard import Mutation
 from . import bo_guard, config, vault
 from .write_contract import PathMutationContext
 
@@ -358,6 +359,7 @@ def execute_move(
     vault_root = config.VAULT_PATH.resolve()
 
     if dry_run:
+        vault.resolve_vault_path(source, mutation=Mutation("vault_move", "move", destination=(destination, dst)))
         # Same preconditions move_path enforces; read-only evaluation of the
         # same path-mutation gates, so a dry run does not promise a move the
         # real call would refuse.
