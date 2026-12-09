@@ -148,6 +148,7 @@ def tool_gate(*, name: str, description: str, annotations: dict):
 # --- Register all tools ---
 
 from .lender_policy.capture import policy_capture as _policy_capture
+from .lender_policy.extract import SectionHint
 from .lender_policy.legacy import policy_legacy_diff as _policy_legacy_diff
 from .tools.read import vault_read as _vault_read, vault_batch_read as _vault_batch_read, vault_read_section as _vault_read_section
 from .tools.write import vault_write as _vault_write, vault_batch_frontmatter_update as _vault_batch_frontmatter_update, vault_patch_section as _vault_patch_section, vault_append as _vault_append, vault_batch_write as _vault_batch_write, vault_str_replace as _vault_str_replace, vault_batch_str_replace as _vault_batch_str_replace
@@ -458,6 +459,10 @@ def vault_append(
         "Capture a staged lender PDF or HTML page as a write-once policy chapter. "
         "Pass its staging path, SHA-256, kind, retrieval timestamp and retriever. "
         "Use date_basis=retrieved with no amendment date for undated sources. "
+        "For PDFs, sections_hint is an ordered list of {number, title} headings as printed. "
+        "The PDF contents page takes precedence. With neither source the chapter quarantines "
+        "with no_contents_source. Missing or out-of-order headings or a disagreement with "
+        "the PDF contents page quarantine with sections_hint_mismatch. "
         "Pass supersedes for a section change report, or dry_run to preview without writes."
     ),
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -488,6 +493,7 @@ def policy_capture(
     supersedes: str | None = None,
     replaces_capture: str | None = None,
     dry_run: bool = False,
+    sections_hint: list[SectionHint] | None = None,
 ) -> str:
     result = _policy_capture(
         lender_folder=lender_folder, lender_code=lender_code, policy_id=policy_id, title=title,
@@ -497,7 +503,7 @@ def policy_capture(
         topics=topics, signed_as=signed_as, replaces_capture=replaces_capture,
         source_path=source_path, source_sha256=source_sha256, source_kind=source_kind,
         retrieved_at=retrieved_at, retrieved_by=retrieved_by, date_basis=date_basis,
-        supersedes=supersedes, dry_run=dry_run,
+        supersedes=supersedes, dry_run=dry_run, sections_hint=sections_hint,
     )
     if result.get("created"):
         try:

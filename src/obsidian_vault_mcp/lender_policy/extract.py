@@ -2,8 +2,9 @@
 
 from dataclasses import dataclass
 from io import BytesIO
-from itertools import pairwise
+from itertools import pairwise, zip_longest
 import re
+from typing import Literal, TypedDict
 
 import pdfplumber
 from pdfplumber.page import Page
@@ -31,6 +32,17 @@ class Block:
     table: str = ""
 
 
+class SectionHint(TypedDict):
+    number: str
+    title: str
+
+
+@dataclass(frozen=True)
+class ContentsRow:
+    line: str
+    keys: set[tuple[str, str]]
+
+
 @dataclass(frozen=True)
 class Extraction:
     sections: list[SectionInput]
@@ -39,7 +51,8 @@ class Extraction:
     tables_rebuilt: int
     tables_unverified: int
     repeated_cells: tuple[str, ...] = ()
-    history_boundary_lines: tuple[str, ...] = ()
+    contents_source: Literal["pdf", "hint", "none"] = "none"
+    sections_hint_misses: tuple[str, ...] = ()
 
 
 def _inside(char: dict, bounds: tuple) -> bool:
@@ -277,9 +290,12 @@ def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
     return [block for _, block in sorted(positioned, key=lambda pair: pair[0])]
 
 
-def _toc_entries(blocks: list[Block], start: int) -> tuple[int, set[tuple[str, str]]]:
+def _toc_entries(
+    blocks: list[Block], start: int,
+) -> tuple[int, set[tuple[str, str]], list[ContentsRow]]:
     """Find the first body heading matching the preceding contents catalogue."""
     entries: set[tuple[str, str]] = set()
+    rows: list[tuple[int, ContentsRow]] = []
     history_start = None
     for index in range(start + 1, len(blocks)):
         block = blocks[index]
@@ -292,57 +308,87 @@ def _toc_entries(blocks: list[Block], start: int) -> tuple[int, set[tuple[str, s
         leaderless = _LEADERS.sub("", title)
         key = number, normalise(title)
         if key in entries and title == leaderless:
-            return index, entries
+            return index, entries, [row for _, row in rows]
         if history_start is not None:
             continue
-        entries.add((number, normalise(leaderless)))
+        keys = {(number, normalise(leaderless))}
         # Single spaces between a title and page number are common in PDFs.
         if without_page := _PAGE_TRAILER.sub("", leaderless):
-            entries.add((number, normalise(without_page)))
+            keys.add((number, normalise(without_page)))
+        entries.update(keys)
+        rows.append((index, ContentsRow(block.text, keys)))
     if history_start is not None and entries:
         # The history label delimits the catalogue even if the PDF contains
         # no matching body headings. History cannot supply those headings.
-        return history_start, entries
+        return history_start, entries, [row for _, row in rows]
+    # A dedicated contents page can end with a plain list even when none of
+    # its headings recur in the body. A label followed by ordinary prose is
+    # insufficient evidence of a catalogue.
+    next_page = next((i for i in range(start + 1, len(blocks))
+                      if blocks[i].page > blocks[start].page), len(blocks))
+    page_rows = [row for index, row in rows if index < next_page]
+    if (next_page < len(blocks) and page_rows
+            and len(page_rows) == next_page - start - 1):
+        return next_page, {key for row in page_rows for key in row.keys}, page_rows
     # An unmatchable heading could be a partial or differently formatted TOC.
     # Keep every entry verbatim and resume numbering after its last leader row.
     leader_rows = [
         index for index in range(start + 1, len(blocks)) if _LEADERS.search(blocks[index].text)
     ]
-    return (leader_rows[-1] + 1 if leader_rows else start + 1), set()
+    end = leader_rows[-1] + 1 if leader_rows else start + 1
+    return end, set(), [row for index, row in rows if index < end]
 
 
-def _opening_history_candidates(blocks: list[Block], start: int) -> tuple[str, ...]:
-    """List candidate numbered lines without choosing where history ends."""
-    numbered = []
-    first_content = next((i for i in range(start, len(blocks)) if blocks[i].text), None)
-    for index in range(start, len(blocks)):
-        block = blocks[index]
-        if not block.table and (match := _NUMBERED.fullmatch(block.text)):
-            numbered.append((index, match[1], block.text))
-    if not numbered:
-        return ()
-    first_index, first_number, first_line = numbered[0]
-    # A numbered list can begin immediately after the label or restart at
-    # the same number after introductory prose. Neither establishes an end.
-    if first_index == first_content or any(
-        number == first_number and line != first_line for _, number, line in numbered[1:]
-    ):
-        return tuple(line for _, _, line in numbered)
-    return ()
+def _hint_key(hint: SectionHint) -> tuple[str, str]:
+    return hint["number"], normalise(hint["title"])
+
+
+def _hint_misses(
+    hints: list[SectionHint], catalogue: list[ContentsRow] | None,
+    body_headings: dict[tuple[str, str], int],
+) -> tuple[str, ...]:
+    lines = [f"{hint['number']} {hint['title']}" for hint in hints]
+    keys = [_hint_key(hint) for hint in hints]
+    misses = []
+    if catalogue is not None:
+        for item, row in zip_longest(zip(keys, lines, strict=True), catalogue):
+            if item is None:
+                misses.append(f"Missing from hint (PDF contents): {row.line}")
+            elif row is None:
+                misses.append(f"Missing from PDF contents: {item[1]}")
+            elif item[0] not in row.keys:
+                misses.append(f"Hint: {item[1]} (PDF contents: {row.line})")
+    previous = -1
+    for key, line in zip(keys, lines, strict=True):
+        index = body_headings.get(key, -1)
+        if index <= previous:
+            misses.append(f"Missing or out of order in body: {line}")
+        else:
+            previous = index
+    return tuple(misses)
 
 
 def _sections(
-    blocks: list[Block], brands: list[tuple[re.Pattern, str]]
-) -> tuple[list[SectionInput], tuple[str, ...]]:
+    blocks: list[Block], brands: list[tuple[re.Pattern, str]],
+    sections_hint: list[SectionHint] | None,
+) -> tuple[list[SectionInput], Literal["pdf", "hint", "none"], tuple[str, ...]]:
     sections: list[SectionInput] = []
     lines: list[str] = []
     seen: set[str] = set()
     pending_pages: list[int] = []
     toc_start = next((i for i, block in enumerate(blocks)
                       if not block.table and _TOC_LABEL.fullmatch(block.text)), -1)
-    toc_end, entries = _toc_entries(blocks, toc_start) if toc_start >= 0 else (-1, set())
+    toc_end, entries, catalogue = _toc_entries(blocks, toc_start) if toc_start >= 0 else (-1, set(), [])
+    contents_source: Literal["pdf", "hint", "none"] = "none"
+    if catalogue:
+        contents_source = "pdf"
+        if sections_hint is not None:
+            entries = {key for row in catalogue for key in row.keys}
+    elif sections_hint:
+        contents_source = "hint"
+        entries = {_hint_key(hint) for hint in sections_hint}
     closing_history = False
-    history_boundary_lines = ()
+    body_headings: dict[tuple[str, str], int] = {}
 
     def start_section(number: str, title: str, page: int) -> None:
         if sections:
@@ -363,22 +409,23 @@ def _sections(
               and (not toc_start < index < toc_end
                    or any(item.text for item in blocks[index + 1:toc_end]))):
             closing_history = any(number[0].isdigit() for number in seen)
-            if toc_start < 0 and not closing_history:
-                history_boundary_lines = _opening_history_candidates(blocks, index + 1)
             start_section("change-history", block.text, first)
             heading = True
         else:
             match = _NUMBERED.fullmatch(block.text) if not block.table else None
             in_history = bool(sections and sections[-1]["number"] == "change-history")
-            history_entry = in_history and (closing_history or index < toc_start)
+            history_entry = (contents_source != "hint" and in_history
+                             and (closing_history or index < toc_start))
             heading = bool(
                 match and match[1] not in seen and not toc_start < index < toc_end
                 and not history_entry
-                and (not entries or index < toc_start
+                and (not entries or (contents_source == "pdf" and index < toc_start)
                      or (match[1], normalise(match[2])) in entries)
             )
             if heading:
                 start_section(*match.groups(), first)
+                if sections_hint is not None and index >= toc_end:
+                    body_headings[match[1], normalise(match[2])] = index
         if not sections:
             start_section("preamble", "Preamble", first)
         for page in pending_pages:
@@ -402,12 +449,16 @@ def _sections(
         lines.append(f"<!-- p.{page} -->")
         sections[-1]["pages"] = (sections[-1]["pages"][0], page)
     sections[-1]["text"] = "\n".join(lines)
-    return sections, history_boundary_lines
+    misses = _hint_misses(
+        sections_hint, catalogue if contents_source == "pdf" else None, body_headings,
+    ) if sections_hint is not None else ()
+    return sections, contents_source, misses
 
 
 def extract_pdf(
     pdf: bytes, *, clutter: frozenset[str] = DEFAULT_CLUTTER,
     brands: list[tuple[re.Pattern, str]] | None = None,
+    sections_hint: list[SectionHint] | None = None,
 ) -> Extraction:
     blocks: list[Block] = []
     original: list[str] = []
@@ -419,10 +470,10 @@ def extract_pdf(
             page.close()
     if not any(text.strip() for text in original):
         raise ValueError("no_text_layer")
-    sections, history_boundary_lines = _sections(blocks, brands or [])
+    sections, contents_source, misses = _sections(blocks, brands or [], sections_hint)
     return Extraction(
         sections, "\n".join(original), len(original),
         sum(block.table == "rebuilt" for block in blocks),
         sum(block.table == "unverified" for block in blocks),
-        history_boundary_lines=history_boundary_lines,
+        contents_source=contents_source, sections_hint_misses=misses,
     )

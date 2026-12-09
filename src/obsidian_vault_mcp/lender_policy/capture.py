@@ -14,7 +14,7 @@ import yaml
 from .. import config, vault
 from ..access_context import access_context
 from ..tools.write import vault_append
-from .extract import DEFAULT_CLUTTER, extract_pdf
+from .extract import DEFAULT_CLUTTER, SectionHint, extract_pdf
 from .extract_html import extract_html
 from .format import parse_chapter, render_body, render_chapter, section_hash
 from .qa import numeric_qa
@@ -181,8 +181,15 @@ def policy_capture(
     supersedes: str | None = None,
     replaces_capture: str | None = None,
     dry_run: bool = False,
+    sections_hint: list[SectionHint] | None = None,
 ) -> dict:
-    """Capture verbatim policy text and QA results from a staged lender original."""
+    """Capture verbatim policy text and QA results from a staged lender original.
+
+    For PDFs, sections_hint supplies ordered {number, title} headings as printed
+    in the document. A PDF contents page takes precedence. A missing contents
+    source quarantines with no_contents_source. Missing or out-of-order hinted
+    headings or disagreement with the contents page cause sections_hint_mismatch.
+    """
     try:
         root = config.LENDER_POLICY_ROOT
         if not exact_vault_path(root).is_dir():
@@ -196,6 +203,8 @@ def policy_capture(
             raise ValueError("invalid_doc_class")
         if source_kind not in {"pdf", "html"}:
             raise ValueError("invalid_source_kind")
+        if source_kind == "html" and sections_hint is not None:
+            raise ValueError("sections_hint_requires_pdf")
         if (source_kind == "pdf" and not source_file.endswith(".pdf")) or any(char in source_file for char in "[]"):
             raise ValueError("invalid_source_file")
         path_component(source_file)
@@ -250,6 +259,7 @@ def policy_capture(
         extracted = extractor(
             data, clutter=DEFAULT_CLUTTER if clutter is None else frozenset(clutter.splitlines()),
             brands=_brand_patterns(f"{lender}/_manifest.md", lender_code),
+            **({"sections_hint": sections_hint} if sections_hint is not None else {}),
         )
         now = datetime.now(_AEST)
         meta = {
@@ -297,11 +307,13 @@ def policy_capture(
             extracted.source_text, render_body(meta, extracted.sections), source_kind=source_kind,
             repeated_cells=extracted.repeated_cells,
         )
-        if extracted.history_boundary_lines:
-            boundary_note = "history_heading_boundary_uncertain (numbered lines):\n" + "\n".join(
-                extracted.history_boundary_lines
-            )
-            qa_notes = "\n".join(filter(None, (qa_notes, boundary_note)))
+        contents_note = ""
+        if source_kind == "pdf":
+            if extracted.contents_source == "none":
+                contents_note = "no_contents_source"
+            elif extracted.sections_hint_misses:
+                contents_note = "sections_hint_mismatch:\n" + "\n".join(extracted.sections_hint_misses)
+        qa_notes = "\n".join(filter(None, (qa_notes, contents_note)))
         meta["extraction"] = {
             "method": "pdfplumber" if source_kind == "pdf" else "html5lib",
             "tables_rebuilt": extracted.tables_rebuilt,
@@ -309,7 +321,9 @@ def policy_capture(
             "numeric_check": numeric_check,
             "qa_notes": qa_notes,
         }
-        if numeric_check == "failed" or extracted.tables_unverified or extracted.history_boundary_lines:
+        if source_kind == "pdf":
+            meta["extraction"]["contents_source"] = extracted.contents_source
+        if numeric_check == "failed" or extracted.tables_unverified or contents_note:
             meta["status"] = "quarantined"
         markdown = render_chapter(meta, extracted.sections)
         result = {"path": chapter, "source_path": source, "status": meta["status"],
