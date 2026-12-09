@@ -21,6 +21,7 @@ _CHANGE_LABEL = re.compile(
 )
 _LEADERS = re.compile(r"\s*(?:\.{2,}|…+)\s*[0-9]+\s*$")
 _PAGE_TRAILER = re.compile(r"\s+[0-9]+\s*$")
+_HISTORY_SENTENCE_END = re.compile(r"""[.!?]["'’”)]*$""")
 _TICKS = str.maketrans("√✔", "✓✓")
 
 
@@ -317,7 +318,6 @@ def _sections(
                       if not block.table and _TOC_LABEL.fullmatch(block.text)), -1)
     toc_end, entries = _toc_entries(blocks, toc_start) if toc_start >= 0 else (-1, set())
     closing_history = False
-    history_page = 0
 
     def start_section(number: str, title: str, page: int) -> None:
         if sections:
@@ -337,18 +337,20 @@ def _sections(
         elif (not block.table and "change-history" not in seen and _CHANGE_LABEL.fullmatch(block.text)
               and (not toc_start < index < toc_end
                    or any(item.text for item in blocks[index + 1:toc_end]))):
-            history_page = block.page
             closing_history = any(number[0].isdigit() for number in seen)
             start_section("change-history", block.text, first)
             heading = True
         else:
             match = _NUMBERED.fullmatch(block.text) if not block.table else None
             in_history = bool(sections and sections[-1]["number"] == "change-history")
-            # With no catalogue to match against, keep numbered entries on
-            # the opening history page together and resume on a later page.
+            # Without a contents match, sentence-like numbered history entries
+            # stay in history even when they run onto another page.
+            history_entry = in_history and (
+                closing_history or (not entries and match and _HISTORY_SENTENCE_END.search(match[2]))
+            )
             heading = bool(
                 match and match[1] not in seen and not toc_start < index < toc_end
-                and not (in_history and (closing_history or (not entries and block.page == history_page)))
+                and not history_entry
                 and (not entries or index < toc_start
                      or (match[1], normalise(match[2])) in entries)
             )

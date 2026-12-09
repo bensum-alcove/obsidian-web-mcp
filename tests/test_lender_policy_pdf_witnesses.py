@@ -80,3 +80,27 @@ def test_numbered_history_keeps_policy_anchors(policy_vault, with_toc):
     assert (exceptions["sid"], exceptions["title"], exceptions["pages"]) == (
         "WBC-03.16-2", "Exceptions", (2, 2),
     )
+
+
+@pytest.mark.parametrize("history_entries,break_at", [
+    (["1 Amended wording.", "2 Clarified exceptions.", "3 Updated dates."], 1),
+    (["1 Amended wording.", "2 Clarified exceptions.", "3 Updated dates."], None),
+    (["Amended wording."], None),
+], ids=["continues", "same-page", "unnumbered"])
+def test_history_boundary_without_contents(policy_vault, history_entries, break_at):
+    headings = ["1 Eligibility", "2 Exceptions", "3 Valuation"]
+    if break_at is None:
+        pages = [["Change history", *history_entries, *headings]]
+    else:
+        pages = [["Change history", *history_entries[:break_at]],
+                 [*history_entries[break_at:], *headings]]
+    result = capture_pdf(pdf(*pages), dry_run=True)
+    assert result["extraction"]["numeric_check"] == "passed"
+    history, *policy = parse_chapter(result["markdown"])
+    assert history["sid"] == "WBC-03.16-change-history"
+    assert history["pages"] == (1, len(pages))
+    assert all(entry in history["text"] for entry in history_entries)
+    assert [(part["sid"], part["title"], part["pages"]) for part in policy] == [
+        (f"WBC-03.16-{i}", heading.split(" ", 1)[1], (len(pages), len(pages)))
+        for i, heading in enumerate(headings, start=1)
+    ]
