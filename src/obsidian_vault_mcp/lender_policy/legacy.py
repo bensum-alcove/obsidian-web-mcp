@@ -5,7 +5,7 @@ from difflib import SequenceMatcher
 import re
 
 from ..vault import read_file
-from .format import HEADING, SECTION_COMMENT, fence_at, normalise, split_frontmatter
+from .format import HEADING, SECTION_COMMENT, TABLE_MARKER_PATTERN, fence_at, normalise, split_frontmatter
 
 _MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}\s+.+$")
 _PAGE_OR_BRAND = re.compile(r"<!-- (?:p\.[0-9]+|brand-only: [A-Z0-9]+|table-unverified: .+) -->")
@@ -39,13 +39,19 @@ def _lines(markdown: str, *, canonical: bool = False) -> list[_Line]:
             if not title_seen and line.startswith("# "):
                 title_seen = True
                 continue
-            if line.startswith("> Lender text only (T1).") or _PAGE_OR_BRAND.fullmatch(line):
+            if (line.startswith("> Lender text only (T1).") or _PAGE_OR_BRAND.fullmatch(line)
+                    or TABLE_MARKER_PATTERN.fullmatch(line)):
                 continue
             if SECTION_COMMENT.fullmatch(line):
                 continue
             if section := HEADING.fullmatch(line):
                 number, title = section["number"], section["title"]
                 if number == "preamble":
+                    continue
+                comment = SECTION_COMMENT.fullmatch(lines[index + 1]) if index + 1 < len(lines) else None
+                if comment and (page := comment["first"]) is not None and (
+                    comment["last"] == page and number == f"p{page}" and title.endswith(f" p.{page}")
+                ):
                     continue
                 plain = f"{number} {title}" if number[0].isdigit() else title
         if key := normalise(plain):

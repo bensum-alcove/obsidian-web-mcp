@@ -8,7 +8,7 @@ from xml.etree.ElementTree import Element
 import html5lib
 
 from .extract import (
-    DEFAULT_CLUTTER, Extraction, brand_lines, matching_brands, render_table, unverified_table,
+    Extraction, brand_lines, matching_brands,
 )
 from .format import SectionInput
 
@@ -22,8 +22,7 @@ _BLOCKS = {
 _DISPLAY_NONE = re.compile(r"(?:^|;)\s*display\s*:\s*none\s*(?:!\s*important\s*)?(?:;|$)", re.I)
 _CSS_COMMENTS = re.compile(r"/\*.*?\*/", re.S)
 _NUMBERED_HEADING = re.compile(r"([0-9]+(?:\.[0-9]+)*)(?:[.)])?\s+(.+)")
-_MAX_TABLE_CELLS = 100_000
-_TICKS = str.maketrans("√✔", "✓✓")
+TABLE_TAGS = {"table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "col", "colgroup"}
 
 
 def _visible(node: Element) -> bool:
@@ -82,63 +81,28 @@ def _escape_line(text: str) -> str:
     return re.sub(r"^(?=[#`~>]|[-+*] )", lambda m: "\\", text)
 
 
-def _has_nested_table(node: Element) -> bool:
-    return any(child.tag == "table" or _has_nested_table(child) for child in node if _visible(child))
-
-
-def _table_grid(table: Element) -> tuple[list[list[str]], list[str]] | None:
-    if _has_nested_table(table):
-        return None
-
-    cells: dict[tuple[int, int], str] = {}
-    repeated: list[str] = []
-    height = 0
-    width = 0
-    for group in table:
-        if group.tag not in {"thead", "tbody", "tfoot"}:
-            continue
-        rows = [row for row in group if row.tag == "tr"]
-        # Hidden rows can change the meaning of row spans. Keep their visible
-        # neighbours in an unverified block when the rows cannot be mapped.
-        if not _visible(group) or any(not _visible(row) for row in rows):
-            return None
-        for offset, row in enumerate(rows):
-            y = height + offset
-            x = 0
-            for cell in row:
-                if cell.tag not in {"td", "th"}:
-                    continue
-                while (y, x) in cells:
-                    x += 1
-                try:
-                    rowspan = int(cell.get("rowspan", "1")) or len(rows) - offset
-                    colspan = int(cell.get("colspan", "1"))
-                except ValueError:
-                    return None
-                if not 1 <= rowspan <= len(rows) - offset or not 1 <= colspan <= 1000:
-                    return None
-                if len(cells) + rowspan * colspan > _MAX_TABLE_CELLS:
-                    return None
-                text = _visible_text(cell)
-                value = _escape_markup(text).replace("|", r"\|").replace("\n", "<br>").translate(_TICKS)
-                for dy in range(rowspan):
-                    for dx in range(colspan):
-                        key = (y + dy, x + dx)
-                        if key in cells:
-                            return None
-                        cells[key] = value
-                repeated.extend([text] * (rowspan * colspan - 1))
-                x += colspan
-            width = max(width, x)
-        height += len(rows)
-
-    if not cells or len(cells) != height * width:
-        return None
-    return [[cells[y, x] for x in range(width)] for y in range(height)], repeated
+def _render_table(node: Element) -> str:
+    """Render table structure without copying markup that can execute or fetch."""
+    if not _visible(node):
+        return ""
+    tag = node.tag
+    if tag == "br":
+        return "<br>"
+    content = _escape_markup(node.text or "")
+    content += "".join(_render_table(child) + _escape_markup(child.tail or "") for child in node)
+    if tag not in TABLE_TAGS:
+        return f"<br>{content}<br>" if tag in _BLOCKS else content
+    spans = ("colspan", "rowspan") if tag in {"td", "th"} else ("span",) if tag in {"col", "colgroup"} else ()
+    attributes = "".join(
+        f' {name}="{value}"' for name in spans
+        if re.fullmatch(r"[0-9]+", value := node.get(name, "").strip())
+    )
+    opening = f"<{tag}{attributes}>"
+    return opening if tag == "col" else f"{opening}{content}</{tag}>"
 
 
 def extract_html(
-    source: bytes, *, clutter: frozenset[str] = DEFAULT_CLUTTER,
+    source: bytes, *,
     brands: list[tuple[re.Pattern, str]] | None = None,
 ) -> Extraction:
     # Saved bytes may lack the HTTP charset header. Keep declared HTML encodings
@@ -157,8 +121,6 @@ def extract_html(
     sections: list[SectionInput] = []
     numbers = {"preamble"}
     lines: list[str] = []
-    rebuilt = unverified = 0
-    repeated_cells: list[str] = []
 
     def start(number: str, title: str, level: int) -> None:
         if sections:
@@ -168,19 +130,11 @@ def extract_html(
 
     for tag, block in _blocks(body, structured=True):
         if tag == "table":
-            grid = _table_grid(block)
-            if grid is None:
-                unverified += 1
-                text = unverified_table(_visible_text(block))
-            else:
-                rebuilt += 1
-                rows, repeated = grid
-                repeated_cells.extend(repeated)
-                captions = [_escape_line(_visible_text(child)) for child in block if child.tag == "caption"]
-                text = "\n".join([*captions, render_table(rows)])
+            # The parser's DOM order matches the visible-text traversal.
+            text = "\n" + re.sub(r"\s+", " ", _render_table(block)) + "\n"
         else:
             text = " ".join(_visible_text(block).split()) if tag else block
-            if not text or text in clutter or text.startswith("Home View"):
+            if not text:
                 continue
             if tag in _HEADINGS:
                 match = _NUMBERED_HEADING.fullmatch(text)
@@ -210,4 +164,4 @@ def extract_html(
     if not sections:
         start("preamble", "Preamble", 2)
     sections[-1]["text"] = "\n".join(lines)
-    return Extraction(sections, source_text, None, rebuilt, unverified, tuple(repeated_cells))
+    return Extraction(sections, source_text, None)

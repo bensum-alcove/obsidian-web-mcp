@@ -2,7 +2,7 @@
 
 import pytest
 
-from obsidian_vault_mcp.lender_policy.format import parse_chapter, section_hash
+from obsidian_vault_mcp.lender_policy.format import TABLE_MARKER, parse_chapter, section_hash
 from tests.test_lender_policy import capture_pdf, pdf, policy_vault, text_at
 
 
@@ -14,7 +14,7 @@ def capture_layout(rows, *, leading=22):
                          sections_hint=[{"number": "1", "title": "Eligibility"}])
     section, = parse_chapter(result["markdown"])
     assert section["hash"] == section_hash(section["text"])
-    assert result["extraction"]["numeric_check"] == "passed"
+    assert result["extraction"]["verbatim_check"] == "passed"
     return result, section
 
 
@@ -44,12 +44,12 @@ def test_moving_value_preserves_column_evidence(policy_vault, headers, last_row,
     (left, first), (right, second) = captures
     assert first["text"] != second["text"], (left["status"], right["status"], first["text"])
     assert first["hash"] != second["hash"]
-    assert left["status"] == right["status"] == "quarantined"
-    assert all("table-unverified" in section["text"] for _, section in captures)
+    assert left["status"] == right["status"] == "current"
+    assert all(TABLE_MARKER.format(1) in section["text"] for _, section in captures)
     if last_row:
         for (label, _), (_, section) in zip(headers[1:3], captures, strict=True):
             _, layout = section["text"].split("```text\n", 1)
-            header, row, *_ = layout.splitlines()
+            header, row, *_ = (line for line in layout.splitlines() if line.strip())
             assert row.index("Yes") == header.index(label)
 
 
@@ -59,8 +59,9 @@ def test_unambiguous_borderless_table_is_current(policy_vault):
     for a, b in [("Yes", "No"), ("No", "Yes")]:
         result, section = capture_layout([headers, [("Guarantor", 40), (a, 205), (b, 405)]])
         assert result["status"] == "current"
-        assert result["extraction"]["tables_rebuilt"] == 1
-        assert f"| Guarantor | {a} | {b} |" in section["text"]
+        assert result["extraction"]["tables_marked"] == 1
+        row = next(line for line in section["text"].splitlines() if "Guarantor" in line)
+        assert row.split() == ["Guarantor", a, b]
         results.append(section["hash"])
     assert results[0] != results[1]
 
@@ -99,11 +100,12 @@ def test_history_boundary_without_contents(policy_vault, history_entries, break_
         pages = [["Change history", *history_entries[:break_at]],
                  [*history_entries[break_at:], *headings]]
     result = capture_pdf(pdf(*pages), dry_run=True)
-    assert result["extraction"]["numeric_check"] == "passed"
-    assert result["status"] == "quarantined"
+    assert result["extraction"]["verbatim_check"] == "passed"
+    assert result["status"] == "current"
     assert "no_contents_source" in result["extraction"]["qa_notes"]
     assert all(line in result["markdown"] for line in [*history_entries, *headings])
-    preamble, = parse_chapter(result["markdown"])
-    assert preamble["number"] == "preamble"
-    assert preamble["pages"] == (1, len(pages))
-    assert all(line in preamble["text"] for line in ["Change history", *history_entries, *headings])
+    sections = parse_chapter(result["markdown"])
+    assert [(s["number"], s["pages"]) for s in sections] == [
+        (f"p{n}", (n, n)) for n in range(1, len(pages) + 1)
+    ]
+    assert all(line in section["text"] for page, section in zip(pages, sections, strict=True) for line in page)

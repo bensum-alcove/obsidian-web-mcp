@@ -18,6 +18,8 @@ SECTION_COMMENT = re.compile(
     r"(?: \| pages: (?P<first>[0-9]+)-(?P<last>[0-9]+))? -->"
 )
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+TABLE_MARKER = "> Table as laid out on page {}, check the original before relying on its layout."
+TABLE_MARKER_PATTERN = re.compile(re.escape(TABLE_MARKER).replace(r"\{\}", r"[0-9]+"))
 BRAND_MARKER = re.compile(r"<!-- brand-only: ([A-Z0-9]+) -->")
 _CHARACTERS = str.maketrans({
     "‘": "'", "’": "'", "‛": "'", "′": "'", "“": '"', "”": '"', "″": '"',
@@ -52,6 +54,23 @@ def normalise(text: str) -> str:
 
 
 def section_hash(text: str) -> str:
+    # Horizontal spaces in PDF table evidence carry the column positions.
+    if TABLE_MARKER.split("{}")[0] in text:
+        lines = []
+        inside = False
+        marked = False
+        fence = ""
+        for line in text.splitlines():
+            if inside:
+                closing = fence_at(line, fence)
+                if closing:
+                    line = line.replace(" ", "\ue000")
+                inside = bool(closing)
+            elif marked and (fence := fence_at(line)):
+                inside = True
+            marked = bool(TABLE_MARKER_PATTERN.fullmatch(line))
+            lines.append(line)
+        text = "\n".join(lines)
     return "sha256:" + hashlib.sha256(normalise(text).encode("utf-8")).hexdigest()
 
 

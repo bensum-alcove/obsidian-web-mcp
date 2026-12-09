@@ -14,10 +14,10 @@ import yaml
 from .. import config, vault
 from ..access_context import access_context
 from ..tools.write import vault_append
-from .extract import DEFAULT_CLUTTER, SectionHint, extract_pdf
+from .extract import SectionHint, extract_pdf
 from .extract_html import extract_html
-from .format import parse_chapter, render_body, render_chapter, section_hash
-from .qa import numeric_qa
+from .format import parse_chapter, render_chapter, section_hash
+from .qa import verbatim_qa
 from .source_store import read_staged, store_original
 from .writer import create_base_file, exact_vault_path, path_component
 
@@ -187,9 +187,9 @@ def policy_capture(
 
     For PDFs, pass ordered {number, title} entries in sections_hint from the
     document's own contents or headings. Use an empty number for an unnumbered
-    heading. Without this list the chapter is
-    quarantined with no_contents_source and held back from advice. Hinted
-    headings must match the body in order or cause sections_hint_mismatch.
+    heading. PDFs without a matching section list are cited by page.
+    PDF tables are kept as laid out, with a visible marker. HTML tables keep
+    their source cell order.
     """
     try:
         root = config.LENDER_POLICY_ROOT
@@ -255,13 +255,11 @@ def policy_capture(
         if log_path.exists() and not log_path.is_file():
             raise ValueError("capture_log_is_not_a_file")
 
-        clutter = config.LENDER_POLICY_CLUTTER_LINES
-        extractor = extract_pdf if source_kind == "pdf" else extract_html
-        extracted = extractor(
-            data, clutter=DEFAULT_CLUTTER if clutter is None else frozenset(clutter.splitlines()),
-            brands=_brand_patterns(f"{lender}/_manifest.md", lender_code),
-            **({"sections_hint": sections_hint} if sections_hint is not None else {}),
-        )
+        patterns = _brand_patterns(f"{lender}/_manifest.md", lender_code)
+        if source_kind == "pdf":
+            extracted = extract_pdf(data, title=title, brands=patterns, sections_hint=sections_hint)
+        else:
+            extracted = extract_html(data, brands=patterns)
         now = datetime.now(_AEST)
         meta = {
             "type": "lender-policy",
@@ -304,27 +302,27 @@ def policy_capture(
             "client_applications": [],
             "read_policy": "section-only",
         }
-        numeric_check, qa_notes = numeric_qa(
-            extracted.source_text, render_body(meta, extracted.sections), source_kind=source_kind,
-            repeated_cells=extracted.repeated_cells,
+        check, mismatch = verbatim_qa(
+            extracted, render_chapter(meta, extracted.sections), source_kind=source_kind,
         )
-        contents_note = ""
-        if source_kind == "pdf":
-            if extracted.contents_source == "none":
-                contents_note = "no_contents_source"
-            elif extracted.sections_hint_misses:
-                contents_note = "sections_hint_mismatch:\n" + "\n".join(extracted.sections_hint_misses)
-        qa_notes = "\n".join(filter(None, (qa_notes, contents_note)))
+        notes = [
+            f"p.{page}: page has content but yielded no text"
+            for page in extracted.pages_without_text
+        ]
+        if mismatch:
+            notes.append(mismatch)
+        if extracted.sections_hint_misses:
+            notes.extend(("sections_hint_mismatch", *extracted.sections_hint_misses))
+        elif extracted.contents_source == "page":
+            notes.append("no_contents_source: cited by page")
         meta["extraction"] = {
             "method": "pdfplumber" if source_kind == "pdf" else "html5lib",
-            "tables_rebuilt": extracted.tables_rebuilt,
-            "tables_unverified": extracted.tables_unverified,
-            "numeric_check": numeric_check,
-            "qa_notes": qa_notes,
+            "tables_marked": extracted.tables_marked,
+            "contents_source": extracted.contents_source,
+            **check,
+            "qa_notes": "\n".join(notes),
         }
-        if source_kind == "pdf":
-            meta["extraction"]["contents_source"] = extracted.contents_source
-        if numeric_check == "failed" or extracted.tables_unverified or contents_note:
+        if mismatch or extracted.pages_without_text:
             meta["status"] = "quarantined"
         markdown = render_chapter(meta, extracted.sections)
         result = {"path": chapter, "source_path": source, "status": meta["status"],
@@ -338,21 +336,24 @@ def policy_capture(
 
         if len(markdown.encode("utf-8")) > config.MAX_CONTENT_SIZE:
             raise ValueError("chapter_over_size_cap")
-        store_original(source, data, {
-            "sha256": source_sha256,
-            "lender_code": lender_code,
-            "source_kind": source_kind,
-            "source_system": source_system,
-            "source_url": source_url,
-            "source_entry_id": source_entry_id,
-            "source_file": source_file,
-            "bytes": len(data),
-            "retrieved_at": retrieved_at,
-            "retrieved_by": retrieved_by,
-            "lender_date": amendment_date,
-            "date_basis": date_basis,
-            "first_chapter": chapter,
-        })
+        try:
+            store_original(source, data, {
+                "sha256": source_sha256,
+                "lender_code": lender_code,
+                "source_kind": source_kind,
+                "source_system": source_system,
+                "source_url": source_url,
+                "source_entry_id": source_entry_id,
+                "source_file": source_file,
+                "bytes": len(data),
+                "retrieved_at": retrieved_at,
+                "retrieved_by": retrieved_by,
+                "lender_date": amendment_date,
+                "date_basis": date_basis,
+                "first_chapter": chapter,
+            })
+        except (ValueError, OSError) as exc:
+            return {**result, "status": "quarantined", "error": str(exc)}
         try:
             create_base_file(chapter, markdown, actor=principal)
         except (ValueError, OSError) as exc:

@@ -19,7 +19,7 @@ from obsidian_vault_mcp import config, mutation_ledger, server, vault
 from obsidian_vault_mcp.access_context import AccessContext, access_context
 from obsidian_vault_mcp.lender_policy import capture, extract, format as chapter_format, source_store
 from obsidian_vault_mcp.lender_policy.legacy import policy_legacy_diff
-from obsidian_vault_mcp.lender_policy.qa import numeric_qa
+from obsidian_vault_mcp.lender_policy.qa import verbatim_qa
 
 VECTORS = [
     ("LVR ≤80% - LMI and LMI waivers are not available\n",
@@ -110,7 +110,6 @@ def policy_vault(vault_dir, tmp_path, monkeypatch):
     lender = root / "Westpac"
     lender.mkdir(parents=True)
     monkeypatch.setattr(config, "LENDER_POLICY_ROOT", root.relative_to(vault_dir).as_posix())
-    monkeypatch.setattr(config, "LENDER_POLICY_CLUTTER_LINES", None)
     for setting, name in (("LENDER_POLICY_STAGING", "staging"), ("LENDER_POLICY_STORE", "store")):
         directory = tmp_path / name
         directory.mkdir()
@@ -171,7 +170,7 @@ def test_hash_normalisation_order():
 
 
 @pytest.mark.parametrize("with_toc", [False, True])
-def test_structure_and_clutter(policy_vault, with_toc):
+def test_structure_and_visible_pdf_text(policy_vault, with_toc):
     titles = ["1 Scope", "1.2 Access", "1.2.3 Terms", "1.2.3.4 Borrowers"]
     clutter = ["Logout", "Contact Us", "Rate this policy", "Comment on this policy", "Home View Policy"]
     pages = [["Lender's introductory text", *clutter]]
@@ -199,7 +198,7 @@ def test_structure_and_clutter(policy_vault, with_toc):
     if with_toc:
         assert "Table of Contents" in sections[0]["text"]
         assert "2 supporting documents are required." in deepest["text"]
-    assert all(line not in md for line in clutter)
+    assert all(line in md for line in clutter)
     assert "Prior limit was $50,000." in sections[-1]["text"]
 
 
@@ -229,18 +228,18 @@ def test_merged_cells_and_ticks(policy_vault):
     result = capture_pdf(table_pdf(), dry_run=True,
                          sections_hint=[{"number": "1", "title": "Table evidence"}])
     assert result["status"] == "current", result
-    assert result["extraction"]["tables_rebuilt"] == 1
-    assert "| Eligible products | Eligible products |" in result["markdown"]
-    assert "| Bridge | ✓ |" in result["markdown"]
+    assert result["extraction"]["tables_marked"] == 1
+    assert result["markdown"].count("Eligible products") == 1
+    assert re.search(r"Bridge +√", result["markdown"])
 
 
-def test_unmappable_table_keeps_text_and_quarantines(policy_vault):
+def test_incomplete_table_keeps_text_and_is_current(policy_vault):
     result = capture_pdf(table_pdf(incomplete=True), dry_run=True,
                          sections_hint=[{"number": "1", "title": "Table evidence"}])
-    assert result["status"] == "quarantined", result
-    assert result["extraction"]["tables_unverified"] == 1
-    assert result["extraction"]["numeric_check"] == "passed"
-    assert "<!-- table-unverified:" in result["markdown"]
+    assert result["status"] == "current", result
+    assert result["extraction"]["tables_marked"] == 1
+    assert result["extraction"]["verbatim_check"] == "passed"
+    assert chapter_format.TABLE_MARKER.format(1) in result["markdown"]
     assert "```text" in result["markdown"]
     assert "$20,000" in result["markdown"]
 
@@ -339,7 +338,9 @@ def test_refuses_symlink_redirects_and_wrong_destination_case(policy_vault):
 
 def test_pdf_and_date_refusals(policy_vault, monkeypatch):
     vault_dir, root, lender = policy_vault
-    assert capture_pdf(pdf("40 40 50 50 re S"))["error"] == "no_text_layer"
+    image_only = capture_pdf(pdf("40 40 50 50 re S"), dry_run=True)
+    assert image_only["status"] == "quarantined"
+    assert "p.1: page has content but yielded no text" in image_only["extraction"]["qa_notes"]
     assert capture_pdf(b"not a PDF")["error"] == "invalid_or_unsupported_pdf"
     assert "invalid_date" in capture_pdf(pdf(["1 Rules"]), published_date="2026-8-16")["error"]
     assert "invalid_date" in capture_pdf(pdf(["1 Rules"]), effective_from="2026-02-31")["error"]
@@ -353,13 +354,31 @@ def test_pdf_and_date_refusals(policy_vault, monkeypatch):
     assert capture_pdf(synthetic)["error"] == "lender_policy_root_missing"
 
 
-def test_numeric_check_counts_formats_and_multiplicity():
-    source = "1 Rate\n$ 1,000.25 and 8 – 10%, then $1,000.25."
-    body = "# H1\n\n> 55 banner\n\n## WBC 03.16 §1 Rate\n<!-- sid: WBC-03.16-1 | hash: sha256:0000000000000000000000000000000000000000000000000000000000000000 | pages: 3-3 -->\n<!-- p.3 -->\n$1000.25 and 8-10%, then $1,000.25."
-    assert numeric_qa(source, body) == ("passed", "")
-    failed, notes = numeric_qa(source, body.replace("then $1,000.25.", "then."))
-    assert failed == "failed"
-    assert notes == "$1000.25: PDF 2, capture 1"
+def test_verbatim_check_detects_order_loss_and_numeric_changes():
+    source = "1 Rate\n$1,000.25 and 8–10%, then $1,000.25."
+    extracted = extract.Extraction([], source, 1, contents_source="hint", source_pages=(source,))
+    body = """# H1
+
+> 55 banner
+
+## WBC 03.16 §1 Rate
+<!-- sid: WBC-03.16-1 | hash: sha256:0000000000000000000000000000000000000000000000000000000000000000 | pages: 1-1 -->
+<!-- p.1 -->
+$1,000.25 and 8–10%, then $1,000.25.
+"""
+    check, note = verbatim_qa(extracted, body, source_kind="pdf")
+    assert check["verbatim_check"] == "passed"
+    assert check["source_tokens"] == check["capture_tokens"]
+    assert note == ""
+    for altered in (
+        body.replace("and 8–10%, then", "then 8–10%, and"),
+        body.replace("then $1,000.25.", "then."),
+        body.replace("1,000.25", "1000.25", 1),
+        body.replace("$1,000.25", "$-1,000.25", 1),
+    ):
+        check, note = verbatim_qa(extracted, altered, source_kind="pdf")
+        assert check["verbatim_check"] == "failed"
+        assert note.startswith("p.1: verbatim text mismatch")
 
 
 def test_dropped_number_quarantines(policy_vault, monkeypatch):
@@ -375,8 +394,8 @@ def test_dropped_number_quarantines(policy_vault, monkeypatch):
     result = capture_pdf(pdf(["1 Rules", "Income at least $1,250."]),
                          sections_hint=[{"number": "1", "title": "Rules"}])
     assert result["status"] == "quarantined"
-    assert result["extraction"]["numeric_check"] == "failed"
-    assert "$1250: PDF 1, capture 0" in result["extraction"]["qa_notes"]
+    assert result["extraction"]["verbatim_check"] == "failed"
+    assert "p.1: verbatim text mismatch" in result["extraction"]["qa_notes"]
 
 
 def test_pdf_stored_once_and_markdown_writes_ledgered(policy_vault, monkeypatch):
@@ -584,8 +603,7 @@ def test_store_publication_has_no_delete_or_replacement_path():
     assert source_store._RENAME_NOREPLACE == 1
 
 
-def test_html_structure_and_visible_text(policy_vault, monkeypatch):
-    monkeypatch.setattr(config, "LENDER_POLICY_CLUTTER_LINES", "Rate this policy\nPortal menu")
+def test_html_structure_and_visible_text(policy_vault):
     source = """<html><head><title>Invisible 100</title></head><body>
     <header>Header 101</header><nav>Navigation 102</nav><footer>Footer 103</footer>
     <script>let x = 104;</script><style>p { z-index: 105; }</style>
@@ -599,30 +617,32 @@ def test_html_structure_and_visible_text(policy_vault, monkeypatch):
     </body></html>""".encode("utf-8")
     result = capture_html(source, dry_run=True)
     assert result["status"] == "current", result
-    assert result["extraction"]["tables_rebuilt"] == 1
+    assert result["extraction"]["verbatim_check"] == "passed"
     md = result["markdown"]
     sections = chapter_format.parse_chapter(md)
     assert [(entry["number"], entry["level"], entry["pages"]) for entry in sections] == [
-        ("1", 2, None), ("1.2", 3, None),
+        ("preamble", 2, None), ("1", 2, None), ("1.2", 3, None),
     ]
-    assert "| 12 months | 12 months |" in md
-    assert "| Bridge | ✓ |" in md
-    for line in ("Limit is 80%.", "Policy appllies.", "Evidence for 2026"):
+    assert '<th colspan="2">12 months</th>' in md
+    assert md.count("12 months") == 1
+    assert "<td>Bridge</td><td>✔</td>" in md
+    for line in ("Limit is 80%.", "Policy appllies.", "Evidence for 2026", "Portal menu", "Rate this policy"):
         assert line in md
-    for hidden in ("Invisible", "Header 10", "Navigation", "Footer 10", "Hidden", "Portal menu", "Rate this policy"):
+    for hidden in ("Invisible", "Header 10", "Navigation", "Footer 10", "Hidden"):
         assert hidden not in md
     assert " | pages:" not in md and "<!-- p." not in md
     assert frontmatter.loads(md)["source_pages"] is None
 
 
-def test_html_unmappable_table_falls_back_to_verbatim_text(policy_vault):
-    source = b"<h1>Rates</h1><table><tr><th>A</th><th>B</th></tr><tr><td>80%</td></tr></table>"
+def test_html_ragged_table_keeps_source_cell_order(policy_vault):
+    source = (
+        b"<h1>Rates</h1><table><tr><th>A</th><th>B</th></tr>"
+        b"<tr><td>80% -<br>7 years</td></tr></table>"
+    )
     result = capture_html(source, dry_run=True)
-    assert result["status"] == "quarantined"
-    assert result["extraction"]["tables_unverified"] == 1
-    assert result["extraction"]["numeric_check"] == "passed"
-    assert "<!-- table-unverified:" in result["markdown"]
-    assert "80%" in result["markdown"]
+    assert result["status"] == "current"
+    assert result["extraction"]["verbatim_check"] == "passed"
+    assert "<tr><th>A</th><th>B</th></tr><tr><td>80% -<br>7 years</td></tr>" in result["markdown"]
 
 
 def test_unnumbered_html_sections_and_determinism(policy_vault, monkeypatch):
@@ -649,12 +669,19 @@ def test_unnumbered_html_sections_and_determinism(policy_vault, monkeypatch):
     assert all(section["hash"] == chapter_format.section_hash(section["text"]) for section in sections)
 
 
-def test_html_visible_number_dropped_by_clutter_quarantines(policy_vault, monkeypatch):
-    monkeypatch.setattr(config, "LENDER_POLICY_CLUTTER_LINES", "Limit is 88%.")
+def test_html_visible_number_dropped_from_capture_quarantines(policy_vault, monkeypatch):
+    extract_html = capture.extract_html
+
+    def extraction_with_dropped_number(*args, **kwargs):
+        result = extract_html(*args, **kwargs)
+        result.sections[0]["text"] = result.sections[0]["text"].replace("88%", "")
+        return result
+
+    monkeypatch.setattr(capture, "extract_html", extraction_with_dropped_number)
     result = capture_html(b"<h1>Rules</h1><p>Limit is 88%.</p>", dry_run=True)
     assert result["status"] == "quarantined"
-    assert result["extraction"]["numeric_check"] == "failed"
-    assert "88%: HTML 1, capture 0" in result["extraction"]["qa_notes"]
+    assert result["extraction"]["verbatim_check"] == "failed"
+    assert "HTML: verbatim text mismatch" in result["extraction"]["qa_notes"]
 
 
 def test_retrieved_date_filename_and_sidecar(policy_vault):
@@ -730,15 +757,15 @@ def test_borderless_pdf_preserves_ambiguous_column_layout(policy_vault):
 
     for column, product in ((205, "Standard"), (405, "Investor")):
         result = capture_pdf(matrix(column), dry_run=True)
-        assert result["status"] == "quarantined"
-        assert result["extraction"]["tables_unverified"] == 1
+        assert result["status"] == "current"
+        assert result["extraction"]["tables_marked"] == 1
         section, = chapter_format.parse_chapter(result["markdown"])
         header = next(line for line in section["text"].splitlines() if "Investor" in line)
-        row = next(line for line in section["text"].splitlines() if "Guarantor required" in line)
+        row = next(line for line in section["text"].splitlines() if re.search(r"Guarantor +required", line))
         assert row.index("Yes") == header.index(product)
 
 
-def test_html_hidden_table_cells_keep_their_column_spans(policy_vault):
+def test_html_hidden_table_cells_are_omitted(policy_vault):
     doc = (
         b"<h2>1 Eligibility</h2><table>"
         b"<tr><th aria-hidden='true' colspan='2'>Standard 123</th><th>Investor</th></tr>"
@@ -746,9 +773,9 @@ def test_html_hidden_table_cells_keep_their_column_spans(policy_vault):
     )
     result = capture_html(doc, dry_run=True)
     assert result["status"] == "current"
-    assert result["extraction"]["numeric_check"] == "passed"
-    assert "|  |  | Investor |" in result["markdown"]
-    assert "| Guarantor required |  |  |" in result["markdown"]
+    assert result["extraction"]["verbatim_check"] == "passed"
+    assert "<tr><th>Investor</th></tr>" in result["markdown"]
+    assert "<tr><td>Guarantor required</td></tr>" in result["markdown"]
     assert "Standard 123" not in result["markdown"]
     assert "No 456" not in result["markdown"]
 
@@ -809,7 +836,7 @@ def test_literal_pdf_fence_preserves_hashes_and_change_report(policy_vault, fenc
         "new_hash": chapter_format.section_hash("2 exceptions allowed."),
     }]
     assert updated["change_report"]["unchanged_count"] == 1
-    assert updated["extraction"]["numeric_check"] == "passed"
+    assert updated["extraction"]["verbatim_check"] == "passed"
 
 
 def test_capture_recovers_missing_log_entry_once_on_concurrent_retry(policy_vault, monkeypatch):
@@ -855,3 +882,33 @@ def test_capture_recovers_missing_log_entry_once_on_concurrent_retry(policy_vaul
     assert f" | Policy Test Bot (policy-test) | capture | {first['path']} | current | " in entry
     assert entry.endswith("changed: 1, added: 0, removed: 0, unchanged: 0")
     assert (chapter.stat().st_ino, stored.stat().st_ino) == inodes
+
+
+def test_captured_pdf_table_retains_layout_and_numbers(policy_vault):
+    source = table_pdf(incomplete=True)
+    result = capture_pdf(source, dry_run=True)
+    assert result["status"] == "current"
+    section, = chapter_format.parse_chapter(result["markdown"])
+    assert "> Table as laid out on page 1, check the original before relying on its layout." in section["text"]
+    assert len(re.findall(r"12 +months", section["text"])) == section["text"].count("$20,000") == 1
+    assert result["extraction"]["verbatim_check"] == "passed"
+
+
+def test_mismatched_pdf_hint_cites_each_page(policy_vault):
+    result = capture_pdf(pdf(["1 Scope", "First page."], ["Second page."]), dry_run=True,
+                         sections_hint=[{"number": "2", "title": "Missing"}])
+    assert result["status"] == "current"
+    sections = chapter_format.parse_chapter(result["markdown"])
+    assert [(s["number"], s["title"], s["pages"]) for s in sections] == [
+        ("p1", "Policy Fixture p.1", (1, 1)), ("p2", "Policy Fixture p.2", (2, 2)),
+    ]
+    assert "2 Missing" in result["extraction"]["qa_notes"]
+
+
+def test_pdf_content_without_extracted_text_quarantines(policy_vault):
+    result = capture_pdf(pdf(["1 Scope", "Extracted text."], "40 40 50 50 re f", ""),
+                         sections_hint=[{"number": "1", "title": "Scope"}])
+    assert result["created"]
+    assert result["status"] == "quarantined"
+    assert "p.2: page has content but yielded no text" in result["extraction"]["qa_notes"]
+    assert "p.3: page has content" not in result["extraction"]["qa_notes"]
