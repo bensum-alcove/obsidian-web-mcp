@@ -47,3 +47,21 @@ def test_unambiguous_borderless_table_is_current(policy_vault):
         assert f"| Guarantor | {a} | {b} |" in section["text"]
         results.append(section["hash"])
     assert results[0] != results[1]
+
+
+@pytest.mark.parametrize("with_toc", [False, True])
+def test_numbered_history_keeps_policy_anchors(policy_vault, with_toc):
+    opening = ["Change history", "1 Amended wording."]
+    if with_toc:
+        opening = ["Contents", "1 Eligibility ....... 2", "2 Exceptions ....... 2", *opening]
+    result = capture_pdf(pdf(opening, ["1 Eligibility", "2 Exceptions"]), dry_run=True)
+    sections = parse_chapter(result["markdown"])
+    history, eligibility, exceptions = sections[-3:]
+    assert (history["number"], history["pages"]) == ("change-history", (1, 1))
+    assert "1 Amended wording." in history["text"]
+    assert (eligibility["sid"], eligibility["title"], eligibility["pages"]) == (
+        "WBC-03.16-1", "Eligibility", (2, 2),
+    )
+    assert (exceptions["sid"], exceptions["title"], exceptions["pages"]) == (
+        "WBC-03.16-2", "Exceptions", (2, 2),
+    )

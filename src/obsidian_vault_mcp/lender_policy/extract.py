@@ -248,8 +248,11 @@ def _page_blocks(page: Page, clutter: frozenset[str]) -> list[Block]:
 def _toc_entries(blocks: list[Block], start: int) -> tuple[int, set[tuple[str, str]]]:
     """Find the first body heading matching the preceding contents catalogue."""
     entries: set[tuple[str, str]] = set()
+    in_history = False
     for index in range(start + 1, len(blocks)):
         block = blocks[index]
+        if not block.table and _CHANGE_LABEL.fullmatch(block.text):
+            in_history = True
         match = _NUMBERED.fullmatch(block.text) if not block.table else None
         if not match:
             continue
@@ -258,6 +261,8 @@ def _toc_entries(blocks: list[Block], start: int) -> tuple[int, set[tuple[str, s
         key = number, normalise(title)
         if key in entries and title == leaderless:
             return index, entries
+        if in_history:
+            continue
         entries.add((number, normalise(leaderless)))
         # Single spaces between a title and page number are common in PDFs.
         if without_page := _PAGE_TRAILER.sub("", leaderless):
@@ -281,6 +286,7 @@ def _sections(
                       if not block.table and _TOC_LABEL.fullmatch(block.text)), -1)
     toc_end, entries = _toc_entries(blocks, toc_start) if toc_start >= 0 else (-1, set())
     closing_history = False
+    history_page = 0
 
     def start_section(number: str, title: str, page: int) -> None:
         if sections:
@@ -297,16 +303,21 @@ def _sections(
         if index == toc_start:
             start_section("toc", block.text, first)
             heading = True
-        elif (not block.table and not toc_start < index < toc_end
-              and "change-history" not in seen and _CHANGE_LABEL.fullmatch(block.text)):
+        elif (not block.table and "change-history" not in seen and _CHANGE_LABEL.fullmatch(block.text)
+              and (not toc_start < index < toc_end
+                   or any(item.text for item in blocks[index + 1:toc_end]))):
+            history_page = block.page
             closing_history = any(number[0].isdigit() for number in seen)
             start_section("change-history", block.text, first)
             heading = True
         else:
             match = _NUMBERED.fullmatch(block.text) if not block.table else None
+            in_history = bool(sections and sections[-1]["number"] == "change-history")
+            # With no catalogue to match against, keep numbered entries on
+            # the opening history page together and resume on a later page.
             heading = bool(
                 match and match[1] not in seen and not toc_start < index < toc_end
-                and not (closing_history and sections[-1]["number"] == "change-history")
+                and not (in_history and (closing_history or (not entries and block.page == history_page)))
                 and (not entries or index < toc_start
                      or (match[1], normalise(match[2])) in entries)
             )
