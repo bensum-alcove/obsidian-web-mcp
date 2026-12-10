@@ -41,6 +41,8 @@ def _search_ripgrep(
     file_pattern: str,
     max_results: int,
     context_lines: int,
+    *,
+    candidate_files: tuple[Path, ...] | None = None,
 ) -> list[dict]:
     """Search using ripgrep for performance.
 
@@ -65,7 +67,8 @@ def _search_ripgrep(
     for excluded in _excluded_dirs_for_scope(search_path):
         cmd.append(f"--glob=!{excluded}/")
 
-    cmd += ["-e", query, "--", str(search_path)]
+    paths = (search_path,) if candidate_files is None else candidate_files
+    cmd += ["-e", query, "--", *map(str, paths)]
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
@@ -110,6 +113,8 @@ def _search_python(
     file_pattern: str,
     max_results: int,
     context_lines: int,
+    *,
+    candidate_files: tuple[Path, ...] | None = None,
 ) -> list[dict]:
     """Fallback Python-based search."""
     import fnmatch
@@ -118,11 +123,12 @@ def _search_python(
     matches = []
     excluded_dirs = _excluded_dirs_for_scope(search_path)
 
-    for file_path in search_path.rglob("*"):
+    paths = search_path.rglob("*") if candidate_files is None else candidate_files
+    for file_path in paths:
         if not file_path.is_file():
             continue
 
-        if any(part in excluded_dirs for part in file_path.relative_to(search_path).parts):
+        if candidate_files is None and any(part in excluded_dirs for part in file_path.relative_to(search_path).parts):
             continue
 
         if not fnmatch.fnmatch(file_path.name, file_pattern):
@@ -228,6 +234,8 @@ def _search_by_tokens(
     context_lines: int,
     require_all: bool = True,
     allow_partial: bool = False,
+    *,
+    candidate_files: tuple[Path, ...] | None = None,
 ) -> list[dict]:
     """Single-pass, per-token ranked search: reads each file once, ranks by how
     many distinct tokens it contains, plus a filename boost. Shared by
@@ -267,10 +275,11 @@ def _search_by_tokens(
     file_data = []  # (file_path, rel_path, content, found_keywords)
     excluded_dirs = _excluded_dirs_for_scope(search_path)
 
-    for file_path in search_path.rglob("*"):
+    paths = search_path.rglob("*") if candidate_files is None else candidate_files
+    for file_path in paths:
         if not file_path.is_file():
             continue
-        if any(part in excluded_dirs for part in file_path.relative_to(search_path).parts):
+        if candidate_files is None and any(part in excluded_dirs for part in file_path.relative_to(search_path).parts):
             continue
         if not fnmatch.fnmatch(file_path.name, file_pattern):
             continue

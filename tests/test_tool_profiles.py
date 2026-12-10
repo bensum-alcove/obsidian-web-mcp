@@ -16,7 +16,7 @@ READ_ONLY = frozenset("""
     vault_read vault_batch_read vault_read_section vault_read_smart vault_search
     vault_search_frontmatter vault_semantic_search vault_query vault_answer_context
     vault_entity vault_client_context vault_list vault_recent_changes vault_stats vault_session_start
-    policy_legacy_diff
+    policy_legacy_diff policy_lookup policy_packet_check
 """.split())
 WRITER = READ_ONLY | frozenset("""
     vault_write vault_append vault_patch_section vault_str_replace vault_batch_write
@@ -64,8 +64,8 @@ with TestClient(server.build_app(), base_url="http://localhost:8420") as client:
     response.raise_for_status()
     payload = response.json()
     tools = payload["result"]["tools"]
-    additions = {"policy_capture", "policy_legacy_diff", "policy_base_update_meta", "policy_annotation_write"}
-    assert len(tools) == 36
+    additions = {"policy_capture", "policy_legacy_diff", "policy_base_update_meta", "policy_annotation_write", "policy_lookup", "policy_packet_check"}
+    assert len(tools) == 38
     assert {item["name"] for item in tools if item["name"] in additions} == additions
     payload["result"]["tools"] = [item for item in tools if item["name"] not in additions]
     legacy_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

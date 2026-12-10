@@ -108,7 +108,7 @@ def _get_model() -> "TextEmbedding":
     return _model
 
 
-def _get_index_path() -> Path:
+def _get_index_path(*, create: bool = True) -> Path:
     # VAULT_SERVICE_STATE_DIR redirects this cache off VAULT_PATH entirely --
     # required when VAULT_PATH is a read-only filesystem view (config.py).
     # Empty (default) is byte-identical to prior behaviour.
@@ -116,16 +116,20 @@ def _get_index_path() -> Path:
         index_dir = Path(config.VAULT_SERVICE_STATE_DIR) / ".semantic-index"
     else:
         index_dir = config.VAULT_PATH / ".semantic-index"
-    index_dir.mkdir(parents=True, exist_ok=True)
+    if create:
+        index_dir.mkdir(parents=True, exist_ok=True)
     return index_dir / "index.db"
 
 
-def _open_db() -> sqlite3.Connection:
-    db = sqlite3.connect(str(_get_index_path()))
+def _open_db(*, read_only: bool = False) -> sqlite3.Connection:
+    path = _get_index_path(create=False) if read_only else _get_index_path()
+    location = path.resolve().as_uri() + "?mode=ro" if read_only else str(path)
+    db = sqlite3.connect(location, uri=read_only)
     db.enable_load_extension(True)
     sqlite_vec.load(db)
     db.enable_load_extension(False)
-    db.execute("PRAGMA journal_mode=WAL")
+    if not read_only:
+        db.execute("PRAGMA journal_mode=WAL")
     return db
 
 

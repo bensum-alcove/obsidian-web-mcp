@@ -42,6 +42,8 @@ KNOWN_MUTATION_TOOLS = {
 KNOWN_READ_TOOLS = {
     "vault_read",
     "policy_legacy_diff",
+    "policy_lookup",
+    "policy_packet_check",
     "vault_batch_read",
     "vault_search",
     "vault_search_frontmatter",

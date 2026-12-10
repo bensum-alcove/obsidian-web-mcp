@@ -32,7 +32,7 @@ TOOL_CLASSES = {
         "vault_search", "vault_search_frontmatter", "vault_semantic_search",
         "vault_query", "vault_answer_context", "vault_entity", "vault_client_context",
         "vault_list", "vault_recent_changes", "vault_stats", "vault_session_start",
-        "policy_legacy_diff",
+        "policy_legacy_diff", "policy_lookup", "policy_packet_check",
     }),
     ToolClass.WRITE: frozenset({
         "vault_write", "vault_append", "vault_patch_section", "vault_str_replace",

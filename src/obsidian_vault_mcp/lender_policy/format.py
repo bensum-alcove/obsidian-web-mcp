@@ -190,3 +190,16 @@ def render_chapter(meta: dict, sections: list[SectionInput]) -> str:
     }
     header = yaml.dump(dates_quoted, Dumper=_ChapterDumper, allow_unicode=True, sort_keys=False)
     return f"---\n{header}---\n\n{render_body(meta, sections)}"
+
+
+def topic_section_ids(body: str, topic: str, lender_code: str) -> list[str]:
+    """Read the controlled topic map's Topic, Lender code and Section IDs cells."""
+    result = []
+    for line in body.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [cell.strip().strip("`") for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 4 or cells[0].casefold() != topic.casefold() or cells[1].casefold() != lender_code.casefold():
+            continue
+        result.extend(re.findall(rf"(?<![\w.-]){re.escape(lender_code)}-[\w.-]+", cells[2], flags=re.I))
+    return list(dict.fromkeys(result))

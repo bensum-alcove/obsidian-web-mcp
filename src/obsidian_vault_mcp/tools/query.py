@@ -91,8 +91,14 @@ def _is_archived(path: str) -> bool:
     return "_Archive" in parts or ".trash" in parts
 
 
+def _is_lender_policy(path: str) -> bool:
+    return Path(path).is_relative_to(Path(config.LENDER_POLICY_ROOT))
+
+
 def _decay_factor(path: str, age_days: float) -> float:
     """Exponential decay multiplier; half-life picked by the longest matching path-prefix key."""
+    if _is_lender_policy(path):
+        return 1.0
     half_life = config.VAULT_QUERY_DEFAULT_HALF_LIFE_DAYS
     best_match_len = -1
     for prefix, hl in config.VAULT_QUERY_HALF_LIFE_OVERRIDES.items():
@@ -387,7 +393,9 @@ def _keyword_leg(query: str, file_pattern: str, fetch_n: int) -> list[tuple[str,
     return _dedupe_first_occurrence(matches)
 
 
-def _semantic_leg(query: str, fetch_n: int) -> list[tuple[str, str | None, str, float]]:
+def _semantic_leg(
+    query: str, fetch_n: int, *, candidate_paths: tuple[str, ...] | None = None,
+) -> list[tuple[str, str | None, str, float]]:
     """Ranked list of (path, heading, content, distance) — best chunk per file, ascending distance."""
     from . import semantic_search as ss
 
@@ -399,11 +407,13 @@ def _semantic_leg(query: str, fetch_n: int) -> list[tuple[str, str | None, str, 
         model = ss._get_model()
         query_emb = next(model.embed([query]))
 
-        db = ss._open_db()
-        knn_rows = db.execute(
-            "SELECT chunk_id, distance FROM vec_chunks WHERE embedding MATCH ? AND k = ?",
-            (ss._serialize(query_emb), fetch_n),
-        ).fetchall()
+        db = ss._open_db() if candidate_paths is None else ss._open_db(read_only=True)
+        sql = "SELECT chunk_id, distance FROM vec_chunks WHERE embedding MATCH ? AND k = ?"
+        params = [ss._serialize(query_emb), fetch_n]
+        if candidate_paths is not None:
+            sql += " AND chunk_id IN (SELECT id FROM chunks WHERE file_path IN (SELECT value FROM json_each(?)))"
+            params.append(json.dumps(candidate_paths))
+        knn_rows = db.execute(sql, params).fetchall()
 
         best_per_file: dict[str, tuple[str | None, str, float]] = {}
         order: list[str] = []
@@ -431,6 +441,29 @@ def _semantic_leg(query: str, fetch_n: int) -> list[tuple[str, str | None, str, 
     finally:
         if db is not None:
             db.close()
+
+
+def scoped_hybrid_hits(question: str, candidate_paths: tuple[str, ...], limit: int) -> list[dict]:
+    """Run the keyword and semantic legs within an exact file set, without decay."""
+    if not question.strip() or not candidate_paths:
+        return []
+    search_path = config.VAULT_PATH.absolute()
+    files = tuple(search_path / path for path in candidate_paths)
+    fetch_n = min(300, max(config.VAULT_SEMANTIC_FETCH_MIN, limit * 10))
+    search = _search_ripgrep if shutil.which("rg") else _search_python
+    keywords = search(question, search_path, "*.md", fetch_n, 1, candidate_files=files)
+    tokens = _tokenize_query(question)
+    if not keywords or (
+        config.VAULT_QUERY_KEYWORD_TOKENIZE and len(tokens) > _SHORT_QUERY_TOKEN_THRESHOLD
+        and _is_weak_keyword_result(keywords, tokens)
+    ):
+        keywords = _search_by_tokens(tokens, search_path, "*.md", fetch_n, 1, candidate_files=files,
+                                     allow_partial=config.VAULT_QUERY_ALLOW_PARTIAL_KEYWORD_MATCH) or keywords
+
+    semantic = _semantic_leg(question, fetch_n, candidate_paths=candidate_paths)
+    scores = _rrf_fuse(list(dict.fromkeys(hit["path"] for hit in keywords)), [hit[0] for hit in semantic])
+    hits = keywords + [{"path": path, "heading": heading, "chunk": content} for path, heading, content, _ in semantic]
+    return sorted(hits, key=lambda hit: (-scores[hit["path"]], hit["path"]))
 
 
 def _nearest_heading(full_path: Path, line_number: int) -> str | None:
@@ -539,7 +572,7 @@ def vault_query(
                 "chunk": chunk,
                 "score": round(fused_score, 6),
                 "updated": modified_dt.isoformat(),
-                "stale": age_days > STALE_DAYS,
+                "stale": not _is_lender_policy(path) and age_days > STALE_DAYS,
                 "expand": {"path": path, "heading": heading} if heading else None,
             })
 

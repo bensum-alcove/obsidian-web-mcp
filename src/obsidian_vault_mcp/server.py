@@ -147,10 +147,13 @@ def tool_gate(*, name: str, description: str, annotations: dict):
 
 # --- Register all tools ---
 
+from .utils import SafeJSONEncoder
 from .lender_policy.capture import policy_capture as _policy_capture
 from .lender_policy import edits as _policy_edits
 from .lender_policy.extract import SectionHint
 from .lender_policy.legacy import policy_legacy_diff as _policy_legacy_diff
+from .lender_policy.lookup import policy_lookup as _policy_lookup
+from .lender_policy.packet import policy_packet_check as _policy_packet_check
 from .tools.read import vault_read as _vault_read, vault_batch_read as _vault_batch_read, vault_read_section as _vault_read_section
 from .tools.write import vault_write as _vault_write, vault_batch_frontmatter_update as _vault_batch_frontmatter_update, vault_patch_section as _vault_patch_section, vault_append as _vault_append, vault_batch_write as _vault_batch_write, vault_str_replace as _vault_str_replace, vault_batch_str_replace as _vault_batch_str_replace
 from .tools.search import vault_search as _vault_search, vault_search_frontmatter as _vault_search_frontmatter
@@ -549,6 +552,29 @@ def policy_annotation_write(path: str, content: str, signed_as: str, expected_re
     return _policy_edit_result(_policy_edits.call(
         _policy_edits.ANNOTATION_TOOL, path, signed_as, content=content, expected_revision=expected_revision,
     ))
+
+
+@tool_gate(
+    name="policy_lookup",
+    description="Look up lender policy as of a date, with Base sections, notices, Alcove notes and freshness.",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def policy_lookup(
+    lender: str, brand: str, topic: str, question: str, channel: str = "broker",
+    sids: list[str] | None = None, as_at: str | None = None, max_sections: int = 6,
+    include_alcove: bool = True, root: str | None = None,
+) -> str:
+    result = _policy_lookup(lender, brand, topic, question, channel, sids, as_at, max_sections, include_alcove, root)
+    return json.dumps(result, ensure_ascii=False, cls=SafeJSONEncoder)
+
+
+@tool_gate(
+    name="policy_packet_check",
+    description="Resolve a lender-policy evidence packet against the vault and compute whether it is advice-ready.",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def policy_packet_check(packet: dict, root: str | None = None) -> str:
+    return json.dumps(_policy_packet_check(packet, root), ensure_ascii=False, cls=SafeJSONEncoder)
 
 
 @tool_gate(
