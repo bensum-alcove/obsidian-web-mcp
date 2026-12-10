@@ -2,6 +2,7 @@
 
 import os
 import re
+from copy import deepcopy
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -152,8 +153,8 @@ def _snapshot(path: str, expected_revision: str) -> tuple[str | None, str]:
 
 
 def _write(path: str, content: str, *, tool: str, signed_as: str, principal: str,
-           revision: str, action: str, detail: str = "") -> dict:
-    log_path = f"{config.LENDER_POLICY_ROOT}/_log.md"
+           revision: str, action: str, detail: str = "", root: str | None = None) -> dict:
+    log_path = f"{root if root is not None else config.LENDER_POLICY_ROOT}/_log.md"
     created, size = vault.write_file_atomic(
         path, content, tool=tool, actor=principal, expected_revision=revision, strict_revision=True,
     )
@@ -202,19 +203,27 @@ def update_base_meta(path: str, updates: dict, signed_as: str, reason: str, expe
         raise ValueError("Expected a Base chapter or notice")
     principal = _principal(META_TOOL).principal_id
     signed_as, reason = _single_line(signed_as, "signed_as"), _string(reason, "reason")
-    _validate_meta(updates, parts[2])
+    audit = {
+        "updated": datetime.now(BRISBANE).date().isoformat(),
+        "last_edited_by": f"{signed_as} ({principal})", "last_edit_note": reason,
+    }
+    return _update_base_meta(path, parts[2], updates, signed_as, principal, reason, expected_revision, audit)
+
+
+def _update_base_meta(
+    path: str, folder: str, updates: dict, signed_as: str, principal: str, reason: str,
+    expected_revision: str, audit: dict, *, root: str | None = None,
+) -> dict:
+    _validate_meta(updates, folder)
     original, revision = _snapshot(path, expected_revision)
     if original is None:
         raise ValueError("Expected an existing Base chapter or notice")
     document = _document(original)
-    edited = update_frontmatter_fields(document, {
-        **updates, "updated": datetime.now(BRISBANE).date().isoformat(),
-        "last_edited_by": f"{signed_as} ({principal})", "last_edit_note": reason,
-    })
+    edited = update_frontmatter_fields(document, {**updates, **audit})
     if _document(edited).body.encode("utf-8") != document.body.encode("utf-8"):
         raise ValueError("Base body bytes would change")
     return _write(path, edited, tool=META_TOOL, signed_as=signed_as, principal=principal,
-                  revision=revision, action="base metadata update", detail=reason)
+                  revision=revision, action="base metadata update", detail=reason, root=root)
 
 
 def _require_fields(data, fields, label: str = "") -> None:
@@ -306,7 +315,7 @@ def _filename(meta, name: str, section: dict) -> None:
         raise ValueError("Annotation filename does not match its kind and Base reference")
 
 
-def _history(body: str) -> list[str]:
+def _history_span(body: str) -> tuple[int, int]:
     lines = body.splitlines()
     if not lines or not lines[0].startswith("# ") or not lines[0][2:].strip():
         raise ValueError("Annotation must begin with a top-level heading")
@@ -339,7 +348,12 @@ def _history(body: str) -> list[str]:
             end = index
     if history is None:
         raise ValueError("Annotation must contain ## History")
-    return lines[history:end]
+    return history, end
+
+
+def _history(body: str) -> list[str]:
+    start, end = _history_span(body)
+    return body.splitlines()[start:end]
 
 
 def write_annotation(path: str, content: str, signed_as: str, expected_revision: str) -> dict:
@@ -368,6 +382,78 @@ def write_annotation(path: str, content: str, signed_as: str, expected_revision:
             raise ValueError("History is append-only and needs a new entry")
     return _write(path, content, tool=ANNOTATION_TOOL, signed_as=signed_as, principal=principal,
                   revision=revision, action="annotation write", detail=meta["kind"])
+
+
+VALIDATOR_NAME = "Lender Policy Validator"
+VALIDATOR_PRINCIPAL = "lender-policy-validator"
+VALIDATOR_NOTE_FIELDS = {
+    "status", "validity.last_checked", "validity.result", "base_ref.file", "base_ref.base_version",
+}
+VALIDITY_RESULTS = {"section-unchanged", "section-changed", "quote-removed", "section-missing"}
+
+
+def apply_validation(path: str, root: str | None, updates: dict, reason: str, expected_revision: str) -> dict:
+    """Publish a validator-only patch through the same guard and revision checks."""
+    # The validator is a local CLI. Nothing on the MCP surface can select this
+    # actor or this restricted edit operation.
+    from . import read_data
+
+    policy_root = read_data.policy_root(root)
+    root_name = read_data.relative(policy_root)
+    file = writer.exact_vault_path(path)
+    parts = file.relative_to(policy_root).parts if file.is_relative_to(policy_root) else ()
+    if len(parts) != 4 or file.suffix != ".md":
+        raise ValueError("Validator target is outside the lender policy folders")
+    reason = _single_line(reason, "reason")
+    if parts[1:3] == ("Base", "Notices") and updates == {"status": "expired"}:
+        return _update_base_meta(
+            path, "Notices", updates, VALIDATOR_NAME, VALIDATOR_PRINCIPAL, reason, expected_revision, {}, root=root_name,
+        )
+    if parts[1] != "Alcove" or parts[2] not in FOLDERS.values() or not updates or updates.keys() - VALIDATOR_NOTE_FIELDS:
+        raise ValueError("Unexpected validator annotation patch")
+    if "status" in updates:
+        _choice(updates["status"], NOTE_STATUSES, "status")
+    _date(updates["validity.last_checked"], "validity.last_checked")
+    _choice(updates["validity.result"], VALIDITY_RESULTS, "validity.result")
+    if "base_ref.file" in updates or "base_ref.base_version" in updates:
+        read_data.reference_path(policy_root, updates.get("base_ref.file"),
+                                 layer="Base", folders={"Chapters", "_Archive"}, lender=parts[0])
+        _string(updates.get("base_ref.base_version"), "base_ref.base_version")
+
+    original, revision = _snapshot(path, expected_revision)
+    if original is None:
+        raise ValueError("Expected an existing Alcove note")
+    document = _document(original)
+    if document.metadata.get("type") != "policy-annotation" or document.metadata.get("layer") != "alcove":
+        raise ValueError("Expected an Alcove policy annotation")
+    fields = {}
+    for key, value in updates.items():
+        parent, _, field = key.partition(".")
+        if field:
+            if parent not in fields:
+                fields[parent] = deepcopy(document.metadata.get(parent) or {})
+                if not isinstance(fields[parent], dict):
+                    raise ValueError(f"Invalid annotation {parent}")
+            fields[parent][field] = value
+        else:
+            fields[parent] = value
+
+    # The anchor may have been changed or removed by a lender. The normal
+    # annotation tool still requires a valid anchor on every caller edit.
+    updated = update_frontmatter_fields(document, fields)
+    header = updated[:len(updated) - len(document.body)]
+    _, index = _history_span(document.body)
+    lines = document.body.splitlines(keepends=True)
+    before = "".join(lines[:index])
+    after = "".join(lines[index:])
+    separator = "" if before.endswith(("\n", "\r")) else document.newline
+    timestamp = datetime.now(BRISBANE).strftime("%Y-%m-%d %H:%M AEST")
+    history = f"- {timestamp} | {VALIDATOR_NAME} | {reason}"
+    content = header + before + separator + history + document.newline + after
+    if len(content.encode("utf-8")) > config.MAX_CONTENT_SIZE:
+        raise ValueError("Annotation content exceeds MAX_CONTENT_SIZE")
+    return _write(path, content, tool=ANNOTATION_TOOL, signed_as=VALIDATOR_NAME, principal=VALIDATOR_PRINCIPAL,
+                  revision=revision, action="annotation validation", detail=reason, root=root_name)
 
 
 def call(tool: str, path: str, signed_as: str, **kwargs) -> dict:

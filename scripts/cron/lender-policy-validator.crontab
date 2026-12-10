@@ -1,0 +1,4 @@
+# Install this line in the Mini PC's user crontab after deploying the reviewed candidate.
+# The host cron uses Australia/Brisbane: 02:40 AEST is 16:40 UTC on the previous day.
+# Run from the dreaming checkout using the same BS Brain path and uv as the dreaming job.
+40 2 * * * cd /home/ben_sum/obsidian-web-mcp && VAULT_PATH=/home/ben_sum/vaults/bs-brain /home/ben_sum/.local/bin/uv run python3 -m obsidian_vault_mcp.lender_policy.validate >> /home/ben_sum/logs/lender-policy-validator.log 2>&1
