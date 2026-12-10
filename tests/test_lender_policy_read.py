@@ -137,6 +137,18 @@ def test_search_scopes_hits_and_maps_actual_line(policy_vault):
     assert all(item["file"] == picked for item in result["sections"])
 
 
+def test_scoped_keyword_order_is_stable_across_candidate_sizes(policy_vault, monkeypatch):
+    paths = [
+        chapter(policy_vault, name=f"candidate-{i:02}", policy_id=str(i), sections=[
+            section(text="Other text.\n" * (500 * (i % 4)) + "peculiarquokka."),
+        ])
+        for i in range(10)
+    ]
+    monkeypatch.setattr(query, "_semantic_leg", lambda *args, **kwargs: [])
+    result = query.scoped_hybrid_hits("peculiarquokka", tuple(reversed(paths)), 10)
+    assert [hit["path"] for hit in result] == paths
+
+
 def test_archive_boundary_and_notice_dates(policy_vault):
     archived = chapter(policy_vault, name="past", folder="_Archive", status="superseded", effective_to=day(-2))
     current = chapter(policy_vault, effective_from=day(-2))

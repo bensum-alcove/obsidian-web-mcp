@@ -67,6 +67,8 @@ def _search_ripgrep(
     for excluded in _excluded_dirs_for_scope(search_path):
         cmd.append(f"--glob=!{excluded}/")
 
+    if candidate_files is not None:
+        cmd.append("--sort=path")
     paths = (search_path,) if candidate_files is None else candidate_files
     cmd += ["-e", query, "--", *map(str, paths)]
 

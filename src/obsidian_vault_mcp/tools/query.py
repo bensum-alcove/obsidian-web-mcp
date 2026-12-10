@@ -447,6 +447,7 @@ def scoped_hybrid_hits(question: str, candidate_paths: tuple[str, ...], limit: i
     """Run the keyword and semantic legs within an exact file set, without decay."""
     if not question.strip() or not candidate_paths:
         return []
+    candidate_paths = tuple(sorted(candidate_paths))
     search_path = config.VAULT_PATH.absolute()
     files = tuple(search_path / path for path in candidate_paths)
     fetch_n = min(300, max(config.VAULT_SEMANTIC_FETCH_MIN, limit * 10))
@@ -460,7 +461,10 @@ def scoped_hybrid_hits(question: str, candidate_paths: tuple[str, ...], limit: i
         keywords = _search_by_tokens(tokens, search_path, "*.md", fetch_n, 1, candidate_files=files,
                                      allow_partial=config.VAULT_QUERY_ALLOW_PARTIAL_KEYWORD_MATCH) or keywords
 
-    semantic = _semantic_leg(question, fetch_n, candidate_paths=candidate_paths)
+    semantic = sorted(
+        _semantic_leg(question, fetch_n, candidate_paths=candidate_paths),
+        key=lambda hit: (hit[3], hit[0]),
+    )
     scores = _rrf_fuse(list(dict.fromkeys(hit["path"] for hit in keywords)), [hit[0] for hit in semantic])
     hits = keywords + [{"path": path, "heading": heading, "chunk": content} for path, heading, content, _ in semantic]
     return sorted(hits, key=lambda hit: (-scores[hit["path"]], hit["path"]))
