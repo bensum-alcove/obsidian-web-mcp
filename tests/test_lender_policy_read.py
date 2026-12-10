@@ -151,6 +151,13 @@ def test_archive_boundary_and_notice_dates(policy_vault):
     assert [item["file"] for item in lookup(sids=[SID])["notices"]] == [effective]
 
 
+def test_undated_current_chapter_is_usable_today_but_cannot_establish_historical_version(policy_vault):
+    path = chapter(policy_vault, effective_from=None)
+    assert lookup(sids=[SID])["sections"][0]["file"] == path
+    assert check(packet(path))["packet"]["advice_ready"] is True
+    assert lookup(as_at=day(-1), sids=[SID])["sections"] == []
+
+
 def test_separate_notes_and_precedent_counts(policy_vault):
     base = chapter(policy_vault)
     statuses = {"active", "draft", "needs-revalidation", "contradicted", "absorbed", "orphaned",

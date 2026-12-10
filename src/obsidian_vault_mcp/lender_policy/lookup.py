@@ -53,8 +53,9 @@ def _in_force(items: list[data.PolicyFile], as_at: date, historical: bool, chann
             continue
         previous = selected.get(key)
         if previous is not None:
-            winner = max((previous, item), key=lambda chapter: (data.date_value(chapter.meta["effective_from"]),
-                                                                chapter.path))
+            winner = max((previous, item), key=lambda chapter: (
+                data.date_value(chapter.meta.get("effective_from")) or date.min, chapter.path,
+            ))
             loser = item if winner is previous else previous
             trace["excluded_chapters"].append({"file": loser.path, "reason": "overlapping version"})
             selected[key] = winner

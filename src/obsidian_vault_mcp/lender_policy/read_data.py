@@ -153,10 +153,11 @@ def recent_precedent(item: PolicyFile, as_at: date) -> bool:
     return bool(outcome and since <= outcome <= as_at)
 
 
-def in_force(meta: dict, as_at: date, *, end_required: bool = False) -> bool:
+def in_force(meta: dict, as_at: date, *, end_required: bool = False, allow_undated: bool = False) -> bool:
     start = date_value(meta.get("effective_from"))
     end = date_value(meta.get("effective_to"))
-    return bool(start and start <= as_at and (
+    started = start <= as_at if start else allow_undated and meta.get("effective_from") is None
+    return bool(started and (
         (end and as_at < end) or (not end_required and meta.get("effective_to") is None)
     ))
 
@@ -165,7 +166,7 @@ def chapter_in_force(item: PolicyFile, as_at: date, *, historical: bool) -> bool
     folder = Path(item.path).parent.name
     status = item.meta.get("status")
     if folder == "Chapters" and status in LIVE_CHAPTER_STATUSES:
-        return in_force(item.meta, as_at)
+        return in_force(item.meta, as_at, allow_undated=not historical)
     return bool(historical and folder == "_Archive" and status == "superseded"
                 and in_force(item.meta, as_at, end_required=True))
 
